@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
@@ -82,7 +83,7 @@ class CommentOut(BaseModel):
     user_id: int
     track_id: int
     body: str
-    created_at: str
+    created_at: datetime
 
 
 class LyricsOut(BaseModel):
