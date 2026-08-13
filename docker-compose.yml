@@ -1,0 +1,29 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: postgresql+psycopg://flowly:flowly@db:5432/flowly
+      JWT_SECRET: ${JWT_SECRET}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      DOWNLOADS_ENABLED: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: flowly
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flowly}
+      POSTGRES_DB: flowly
+    volumes:
+      - flowly_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flowly -d flowly"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+volumes:
+  flowly_pg:
