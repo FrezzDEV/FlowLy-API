@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -8,7 +8,7 @@ from .db import Base
 class CatalogTrack(Base):
     __tablename__ = "catalog_tracks"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    deezer_id: Mapped[int] = mapped_column(Integer, unique=True, index=True)
+    deezer_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
     isrc: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     title: Mapped[str] = mapped_column(String(255), index=True)
     artist: Mapped[str] = mapped_column(String(255), index=True)
