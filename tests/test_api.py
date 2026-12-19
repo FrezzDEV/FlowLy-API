@@ -50,3 +50,28 @@ def test_registration_login_and_filters():
     })
     assert updated.status_code == 200
     assert updated.json()['hide_ai'] is True
+
+
+def test_rate_limit_uses_forwarded_client_ip(monkeypatch):
+    from app import main as app_main
+
+    app_main._rate_buckets.clear()
+    monkeypatch.setattr(app_main, "_RATE_LIMIT", 1)
+
+    first_client = client.get(
+        "/api/v1/search",
+        headers={"x-forwarded-for": "198.51.100.10"},
+    )
+    repeated_client = client.get(
+        "/api/v1/search",
+        headers={"x-forwarded-for": "198.51.100.10"},
+    )
+    second_client = client.get(
+        "/api/v1/search",
+        headers={"x-forwarded-for": "198.51.100.11"},
+    )
+
+    assert first_client.status_code == 200
+    assert repeated_client.status_code == 429
+    assert second_client.status_code == 200
+    app_main._rate_buckets.clear()
