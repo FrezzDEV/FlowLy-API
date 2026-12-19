@@ -23,3 +23,31 @@ def test_stream_id_validator_rejects_non_video_ids():
     from app.music_catalog import YT_ID
     assert YT_ID.fullmatch("dQw4w9WgXcQ")
     assert not YT_ID.fullmatch("not-a-video-id")
+
+
+def test_catalog_deezer_id_uses_bigint():
+    from sqlalchemy import BigInteger
+    from app.music_models import CatalogTrack
+
+    column = CatalogTrack.__table__.c.deezer_id
+    assert isinstance(column.type, BigInteger)
+
+
+def test_track_route_accepts_deezer_ids_above_int32(monkeypatch):
+    from app.music_models import CatalogTrack
+
+    deezer_id = 2_693_784_702
+    track = CatalogTrack(
+        id=1,
+        deezer_id=deezer_id,
+        title="Large ID test",
+        artist="FlowLy",
+        album="Test",
+        duration_sec=180,
+        metadata_json='{"artist": {}, "album": {}}',
+    )
+    monkeypatch.setattr("app.music_catalog._get_track", lambda requested_id, db: track)
+
+    response = client.get(f"/api/v1/track/{deezer_id}")
+    assert response.status_code == 200
+    assert response.json()["id"] == deezer_id
