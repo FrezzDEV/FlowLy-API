@@ -9,6 +9,8 @@ def test_health():
     response = client.get('/health')
     assert response.status_code == 200
     assert response.json()['service'] == 'flowly-api'
+    assert response.json()['database'] == 'ok'
+    assert response.json()['deezer_id_type'] == 'bigint'
 
 
 def test_registration_login_and_filters():
