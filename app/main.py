@@ -72,7 +72,14 @@ _rate_lock = Lock()
 @app.middleware("http")
 async def limit_api_requests(request: Request, call_next):
     if request.url.path.startswith("/api/v1/"):
-        client_ip = request.client.host if request.client else "unknown"
+        # Render terminates public connections at a reverse proxy. Use the
+        # forwarded client address so all users are not rate-limited as one proxy.
+        forwarded_for = request.headers.get("x-forwarded-for", "")
+        client_ip = (
+            forwarded_for.split(",", 1)[0].strip()
+            if forwarded_for.strip()
+            else (request.client.host if request.client else "unknown")
+        )
         now = monotonic()
         with _rate_lock:
             bucket = _rate_buckets.setdefault(client_ip, deque())
