@@ -15,15 +15,24 @@ from .db import get_db
 from .music_models import CatalogTrack, LyricsCache, RecommendationCache
 
 router = APIRouter(prefix="/api/v1", tags=["music catalog"])
-_SIMILAR_CACHE_LOCK = Lock()
+_SIMILAR_CACHE_LOCKS: dict[int, Lock] = {}
+_SIMILAR_CACHE_LOCKS_GUARD = Lock()
+
+
+def _similar_cache_lock(deezer_id: int) -> Lock:
+    with _SIMILAR_CACHE_LOCKS_GUARD:
+        return _SIMILAR_CACHE_LOCKS.setdefault(deezer_id, Lock())
 
 
 def _serialize_similar_requests(handler):
     @wraps(handler)
     def wrapped(*args, **kwargs):
-        # The free Render service runs one instance; serialize cache misses so
-        # simultaneous requests do not fan out into duplicate Last.fm lookups.
-        with _SIMILAR_CACHE_LOCK:
+        # Serialize only requests for the same track. Unrelated tracks can
+        # resolve recommendations concurrently instead of blocking each other.
+        deezer_id = kwargs.get("deezer_id")
+        if deezer_id is None:
+            return handler(*args, **kwargs)
+        with _similar_cache_lock(int(deezer_id)):
             return handler(*args, **kwargs)
     return wrapped
 
