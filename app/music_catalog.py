@@ -97,10 +97,15 @@ def _get_track(deezer_id: int, db: Session) -> CatalogTrack:
 
 
 @router.get("/search")
-def search_tracks(q: str = Query(default="", max_length=200), limit: int = Query(default=25, ge=1, le=50), db: Session = Depends(get_db)):
+def search_tracks(
+    q: str = Query(default="", max_length=200),
+    limit: int = Query(default=25, ge=1, le=50),
+    index: int = Query(default=0, ge=0, le=10000),
+    db: Session = Depends(get_db),
+):
     if not q.strip():
         return {"data": []}
-    data = _get_deezer("/search", {"q": q.strip(), "limit": limit})
+    data = _get_deezer("/search", {"q": q.strip(), "limit": limit, "index": index})
     items = [_cache_track(raw, db) for raw in data.get("data", []) if isinstance(raw, dict)]
     return {"data": [_public_track(item) for item in items]}
 
