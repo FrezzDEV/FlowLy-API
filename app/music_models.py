@@ -38,3 +38,18 @@ class RecommendationCache(Base):
     similar_json: Mapped[str] = mapped_column(Text, default="[]")
     tags_json: Mapped[str] = mapped_column(Text, default="[]")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CatalogPlayEvent(Base):
+    """Anonymous app-wide play event used for FlowLy's popularity chart."""
+    __tablename__ = "catalog_play_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    track_id: Mapped[int] = mapped_column(
+        ForeignKey("catalog_tracks.id", ondelete="CASCADE"),
+        index=True,
+    )
+    played_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        index=True,
+    )
