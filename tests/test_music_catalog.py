@@ -11,6 +11,20 @@ def test_catalog_search_empty_query_is_safe():
     assert response.json() == {"data": []}
 
 
+def test_catalog_search_accepts_pagination_offset(monkeypatch):
+    from app import music_catalog
+
+    seen = {}
+    def fake_deezer(path, params=None):
+        seen.update(params or {})
+        return {"data": []}
+
+    monkeypatch.setattr(music_catalog, "_get_deezer", fake_deezer)
+    response = client.get("/api/v1/search?q=flowly&limit=25&index=50")
+    assert response.status_code == 200
+    assert seen["index"] == 50
+
+
 def test_music_routes_are_registered():
     paths = set(app.openapi()['paths'])
     assert "/api/v1/chart" in paths
