@@ -22,6 +22,8 @@ services:
         generateValue: true
       - key: CORS_ORIGINS
         value: "*"
+      - key: LASTFM_API_KEY
+        sync: false
       - key: YTMUSIC_LANGUAGE
         value: ru
       - key: YTMUSIC_LOCATION
