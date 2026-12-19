@@ -149,8 +149,14 @@ def _match_youtube_music(track: CatalogTrack) -> str:
 
 
 @router.get("/track/{deezer_id}/stream")
-def track_stream_id(deezer_id: int, db: Session = Depends(get_db)):
+def track_stream_id(
+    deezer_id: int,
+    refresh: bool = Query(default=False),
+    db: Session = Depends(get_db),
+):
     track = _get_track(deezer_id, db)
+    if refresh:
+        track.yt_video_id = None
     if not track.yt_video_id:
         track.yt_video_id = _match_youtube_music(track)
         track.updated_at = datetime.utcnow()
@@ -225,12 +231,28 @@ def _lastfm(method: str, params: dict) -> dict:
 
 
 def _deezer_match(title: str, artist: str, db: Session) -> dict | None:
-    data = _get_deezer("/search", {"q": f"{artist} {title}", "limit": 5})
+    data = _get_deezer("/search", {"q": f"{artist} {title}", "limit": 10})
     candidates = [raw for raw in data.get("data", []) if isinstance(raw, dict)]
-    if not candidates:
+    ranked: list[tuple[float, float, float, dict]] = []
+    expected_title, expected_artist = _normalise(title), _normalise(artist)
+    for raw in candidates:
+        raw_artist = raw.get("artist") if isinstance(raw.get("artist"), dict) else {}
+        title_score = SequenceMatcher(
+            None, expected_title, _normalise(str(raw.get("title") or ""))
+        ).ratio()
+        artist_score = SequenceMatcher(
+            None, expected_artist, _normalise(str(raw_artist.get("name") or ""))
+        ).ratio()
+        combined = title_score * 0.62 + artist_score * 0.38
+        if title_score >= 0.58 and artist_score >= 0.45:
+            ranked.append((combined, title_score, artist_score, raw))
+    if not ranked:
         return None
-    candidates.sort(key=lambda raw: SequenceMatcher(None, _normalise(title), _normalise(str(raw.get("title", "")))).ratio(), reverse=True)
-    return _public_track(_cache_track(candidates[0], db))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    best = ranked[0]
+    if best[0] < 0.62:
+        return None
+    return _public_track(_cache_track(best[3], db))
 
 
 @router.get("/track/{deezer_id}/similar")
