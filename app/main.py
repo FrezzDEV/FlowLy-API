@@ -3,7 +3,8 @@ from datetime import datetime, timedelta
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, inspect, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .auth import create_access_token, current_user, hash_password, verify_password
@@ -98,8 +99,23 @@ def _filter_tracks(tracks: list[Track], filters: UserFilterSettings, db: Session
 
 
 @app.get("/health")
-def health():
-    return {"status": "ok", "service": "flowly-api", "version": "0.3.0", "downloads_enabled": settings.downloads_enabled}
+def health(db: Session = Depends(get_db)):
+    try:
+        db.execute(select(1))
+        columns = inspect(engine).get_columns("catalog_tracks")
+        deezer_column = next((column for column in columns if column["name"] == "deezer_id"), None)
+        if deezer_column is None or deezer_column["type"].__class__.__name__.lower() != "bigint":
+            raise HTTPException(503, "Catalog database schema is not ready")
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, "Database is unavailable") from exc
+    return {
+        "status": "ok",
+        "service": "flowly-api",
+        "version": "0.3.0",
+        "database": "ok",
+        "deezer_id_type": "bigint",
+        "downloads_enabled": settings.downloads_enabled,
+    }
 
 
 @app.post("/api/v1/auth/register", response_model=UserOut, status_code=201)
