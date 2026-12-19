@@ -1,6 +1,10 @@
 from datetime import datetime, timedelta
+from collections import deque
+from threading import Lock
+from time import monotonic
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func, inspect, or_, select
@@ -56,6 +60,38 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# A lightweight per-process guard for the single-instance free Render service.
+# It limits accidental/public API abuse without adding a paid Redis dependency.
+_RATE_LIMIT = 120
+_RATE_WINDOW_SECONDS = 60.0
+_rate_buckets: dict[str, deque[float]] = {}
+_rate_lock = Lock()
+
+
+@app.middleware("http")
+async def limit_api_requests(request: Request, call_next):
+    if request.url.path.startswith("/api/v1/"):
+        client_ip = request.client.host if request.client else "unknown"
+        now = monotonic()
+        with _rate_lock:
+            bucket = _rate_buckets.setdefault(client_ip, deque())
+            while bucket and now - bucket[0] >= _RATE_WINDOW_SECONDS:
+                bucket.popleft()
+            if len(bucket) >= _RATE_LIMIT:
+                retry_after = max(1, int(_RATE_WINDOW_SECONDS - (now - bucket[0])))
+                return JSONResponse(
+                    status_code=429,
+                    content={"detail": "Too many requests; retry shortly."},
+                    headers={"Retry-After": str(retry_after)},
+                )
+            bucket.append(now)
+            if len(_rate_buckets) > 5000:
+                stale = [key for key, values in _rate_buckets.items()
+                         if not values or now - values[-1] >= _RATE_WINDOW_SECONDS]
+                for key in stale:
+                    _rate_buckets.pop(key, None)
+    return await call_next(request)
 
 
 def _get_filters(user_id: int, db: Session) -> UserFilterSettings:
