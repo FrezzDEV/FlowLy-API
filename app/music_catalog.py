@@ -157,6 +157,7 @@ def track_stream_id(
     track = _get_track(deezer_id, db)
     if refresh:
         track.yt_video_id = None
+        db.commit()
     if not track.yt_video_id:
         track.yt_video_id = _match_youtube_music(track)
         track.updated_at = datetime.utcnow()
