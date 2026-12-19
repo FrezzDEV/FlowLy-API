@@ -65,3 +65,19 @@ def test_track_route_accepts_deezer_ids_above_int32(monkeypatch):
     response = client.get(f"/api/v1/track/{deezer_id}")
     assert response.status_code == 200
     assert response.json()["id"] == deezer_id
+
+
+def test_recommendation_locks_are_scoped_per_track():
+    from app.music_catalog import _similar_cache_lock
+
+    first = _similar_cache_lock(1001)
+    assert first is _similar_cache_lock(1001)
+    assert first is not _similar_cache_lock(1002)
+
+
+def test_stream_match_locks_are_scoped_per_track():
+    from app.music_catalog import _stream_match_lock
+
+    first = _stream_match_lock(2001)
+    assert first is _stream_match_lock(2001)
+    assert first is not _stream_match_lock(2002)
