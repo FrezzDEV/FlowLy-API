@@ -54,7 +54,9 @@ Track versions are represented by `TrackMetadata.version_type`:
 
 ### Music catalog (public, no audio proxy)
 - `GET /api/v1/search?q=...`
-- `GET /api/v1/chart`
+- `GET /api/v1/chart` (external Deezer discovery chart)
+- `POST /api/v1/plays/{deezer_id}` (record an actual FlowLy playback start)
+- `GET /api/v1/chart/popular?days=30` (FlowLy-wide popularity ranked by recorded app plays)
 - `GET /api/v1/track/{deezer_id}`
 - `GET /api/v1/track/{deezer_id}/stream` (returns `yt_video_id` only)
 - `GET /api/v1/track/{deezer_id}/lyrics`
