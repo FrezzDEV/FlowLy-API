@@ -7,12 +7,12 @@ from difflib import SequenceMatcher
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .db import get_db
-from .music_models import CatalogTrack, LyricsCache, RecommendationCache
+from .music_models import CatalogPlayEvent, CatalogTrack, LyricsCache, RecommendationCache
 
 router = APIRouter(prefix="/api/v1", tags=["music catalog"])
 _SIMILAR_CACHE_LOCK = Lock()
@@ -120,6 +120,41 @@ def chart_tracks(limit: int = Query(default=40, ge=1, le=100), db: Session = Dep
 @router.get("/track/{deezer_id}")
 def track_details(deezer_id: int, db: Session = Depends(get_db)):
     return _public_track(_get_track(deezer_id, db))
+
+
+@router.post("/plays/{deezer_id}", status_code=202)
+def record_catalog_play(deezer_id: int, db: Session = Depends(get_db)):
+    """Record a real playback start for the app-wide popularity chart."""
+    track = _get_track(deezer_id, db)
+    db.add(CatalogPlayEvent(track_id=track.id))
+    db.commit()
+    return {"accepted": True}
+
+
+@router.get("/chart/popular")
+def popular_tracks(
+    limit: int = Query(default=20, ge=1, le=50),
+    days: int = Query(default=30, ge=1, le=365),
+    db: Session = Depends(get_db),
+):
+    """Return tracks ranked by real FlowLy plays over the selected time window."""
+    cutoff = datetime.utcnow() - timedelta(days=days)
+    play_count = func.count(CatalogPlayEvent.id).label("play_count")
+    rows = db.execute(
+        select(CatalogTrack, play_count)
+        .join(CatalogPlayEvent, CatalogPlayEvent.track_id == CatalogTrack.id)
+        .where(CatalogPlayEvent.played_at >= cutoff)
+        .group_by(CatalogTrack.id)
+        .order_by(play_count.desc(), CatalogTrack.title.asc())
+        .limit(limit)
+    ).all()
+    return {
+        "data": [
+            {**_public_track(track), "play_count": int(count)}
+            for track, count in rows
+        ],
+        "window_days": days,
+    }
 
 
 def _duration_seconds(value) -> int | None:
