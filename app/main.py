@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from .auth import create_access_token, current_user, hash_password, verify_password
 from .config import settings
-from .db import Base, engine, get_db
+from .db import Base, engine, get_db, upgrade_catalog_deezer_id
 from .models import (
     AppUpdate,
     Favorite,
@@ -44,6 +44,7 @@ from . import music_models  # Register catalog cache tables before create_all.
 from .music_catalog import router as music_catalog_router
 
 Base.metadata.create_all(bind=engine)
+upgrade_catalog_deezer_id()
 app = FastAPI(title=settings.app_name, version="0.3.0")
 app.include_router(theme_features_router)
 app.include_router(music_catalog_router)
