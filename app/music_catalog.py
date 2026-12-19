@@ -262,29 +262,44 @@ def track_similar(deezer_id: int, limit: int = Query(default=20, ge=1, le=50), d
     cached = db.scalar(select(RecommendationCache).where(RecommendationCache.track_id == track.id))
     ttl = timedelta(days=max(1, settings.music_cache_ttl_days))
     if cached is not None and datetime.utcnow() - cached.updated_at < ttl:
-        return {"deezer_id": deezer_id, "data": json.loads(cached.similar_json), "tags": json.loads(cached.tags_json)}
-    similar_data = _lastfm("track.getSimilar", {"artist": track.artist, "track": track.title, "limit": str(limit)})
-    tag_data = _lastfm("track.getTopTags", {"artist": track.artist, "track": track.title})
-    similar_raw = ((similar_data.get("similartracks") or {}).get("track") or [])
-    tags_raw = ((tag_data.get("toptags") or {}).get("tag") or [])
-    if isinstance(similar_raw, dict):
-        similar_raw = [similar_raw]
-    if isinstance(tags_raw, dict):
-        tags_raw = [tags_raw]
+        cached_tags = json.loads(cached.tags_json)
+        if cached_tags or not settings.lastfm_api_key:
+            return {"deezer_id": deezer_id, "data": json.loads(cached.similar_json), "tags": cached_tags}
+
     mapped = []
-    for item in similar_raw[:limit]:
-        if not isinstance(item, dict):
-            continue
-        artist_data = item.get("artist") or {}
-        title, artist = str(item.get("name") or ""), str(artist_data.get("name") or "")
-        if title and artist:
-            try:
-                result = _deezer_match(title, artist, db)
-            except HTTPException:
-                result = None
-            if result:
-                mapped.append(result)
-    tags = [{"name": str(item.get("name", "")), "count": int(item.get("count") or 0)} for item in tags_raw if isinstance(item, dict) and item.get("name")]
+    tags = []
+    if settings.lastfm_api_key:
+        similar_data = _lastfm("track.getSimilar", {"artist": track.artist, "track": track.title, "limit": str(limit)})
+        tag_data = _lastfm("track.getTopTags", {"artist": track.artist, "track": track.title})
+        similar_raw = ((similar_data.get("similartracks") or {}).get("track") or [])
+        tags_raw = ((tag_data.get("toptags") or {}).get("tag") or [])
+        if isinstance(similar_raw, dict):
+            similar_raw = [similar_raw]
+        if isinstance(tags_raw, dict):
+            tags_raw = [tags_raw]
+        for item in similar_raw[:limit]:
+            if not isinstance(item, dict):
+                continue
+            artist_data = item.get("artist") or {}
+            title, artist = str(item.get("name") or ""), str(artist_data.get("name") or "")
+            if title and artist:
+                try:
+                    result = _deezer_match(title, artist, db)
+                except HTTPException:
+                    result = None
+                if result:
+                    mapped.append(result)
+        tags = [{"name": str(item.get("name", "")), "count": int(item.get("count") or 0)} for item in tags_raw if isinstance(item, dict) and item.get("name")]
+    else:
+        # Keep recommendations functional without a Last.fm key; genre tags stay empty.
+        radio_data = _get_deezer(f"/track/{deezer_id}/radio", {"limit": limit})
+        radio_raw = radio_data.get("data", [])
+        for item in radio_raw[:limit]:
+            if isinstance(item, dict):
+                try:
+                    mapped.append(_public_track(_cache_track(item, db)))
+                except HTTPException:
+                    continue
     if cached is None:
         cached = RecommendationCache(track_id=track.id)
         db.add(cached)
