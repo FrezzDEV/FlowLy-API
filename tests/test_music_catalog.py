@@ -12,7 +12,7 @@ def test_catalog_search_empty_query_is_safe():
 
 
 def test_music_routes_are_registered():
-    paths = {route.path for route in app.routes}
+    paths = set(app.openapi()['paths'])
     assert "/api/v1/chart" in paths
     assert "/api/v1/track/{deezer_id}/stream" in paths
     assert "/api/v1/track/{deezer_id}/lyrics" in paths

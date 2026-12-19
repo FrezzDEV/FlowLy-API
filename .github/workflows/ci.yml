@@ -23,4 +23,4 @@ jobs:
       - name: Check import and route registration
         env:
           PYTHONPATH: .
-        run: python -c "from app.main import app; assert any(r.path == '/api/v1/track/{deezer_id}/stream' for r in app.routes)"
+        run: python -c "from app.main import app; assert '/api/v1/track/{deezer_id}/stream' in app.openapi()['paths']"
