@@ -168,24 +168,35 @@ def _match_youtube_music(track: CatalogTrack) -> str:
     return video_id
 
 
+_STREAM_MATCH_LOCKS: dict[int, Lock] = {}
+_STREAM_MATCH_LOCKS_GUARD = Lock()
+
+
+def _stream_match_lock(deezer_id: int) -> Lock:
+    with _STREAM_MATCH_LOCKS_GUARD:
+        return _STREAM_MATCH_LOCKS.setdefault(deezer_id, Lock())
+
+
 @router.get("/track/{deezer_id}/stream")
 def track_stream_id(
     deezer_id: int,
     refresh: bool = Query(default=False),
     db: Session = Depends(get_db),
 ):
-    track = _get_track(deezer_id, db)
-    if refresh:
-        track.yt_video_id = None
-        db.commit()
-    if not track.yt_video_id:
-        track.yt_video_id = _match_youtube_music(track)
-        track.updated_at = datetime.utcnow()
-        db.commit()
-        db.refresh(track)
-    # Only an ID crosses the API boundary; audio URLs and bytes never do.
-    return {"deezer_id": track.deezer_id, "yt_video_id": track.yt_video_id,
-            "title": track.title, "artist": track.artist, "duration_sec": track.duration_sec}
+    # Serialize cache misses per track to prevent duplicate YouTube Music searches.
+    with _stream_match_lock(deezer_id):
+        track = _get_track(deezer_id, db)
+        if refresh:
+            track.yt_video_id = None
+            db.commit()
+        if not track.yt_video_id:
+            track.yt_video_id = _match_youtube_music(track)
+            track.updated_at = datetime.utcnow()
+            db.commit()
+            db.refresh(track)
+        # Only an ID crosses the API boundary; audio URLs and bytes never do.
+        return {"deezer_id": track.deezer_id, "yt_video_id": track.yt_video_id,
+                "title": track.title, "artist": track.artist, "duration_sec": track.duration_sec}
 
 
 @router.get("/track/{deezer_id}/lyrics")
