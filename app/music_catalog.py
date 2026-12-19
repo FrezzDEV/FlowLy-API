@@ -152,7 +152,10 @@ def _normalise(value: str) -> str:
 def _match_youtube_music(track: CatalogTrack) -> str:
     try:
         from ytmusicapi import YTMusic
-        candidates = YTMusic().search(f"{track.artist} {track.title}", filter="songs", limit=15)
+        candidates = YTMusic(
+            language=settings.ytmusic_language,
+            location=settings.ytmusic_location,
+        ).search(f"{track.artist} {track.title}", filter="songs", limit=15)
     except Exception as exc:
         raise HTTPException(503, f"YouTube Music matcher unavailable: {exc}") from exc
     expected_title, expected_artist = _normalise(track.title), _normalise(track.artist)
