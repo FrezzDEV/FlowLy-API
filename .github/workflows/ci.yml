@@ -17,6 +17,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt pytest
       - name: Run tests
-        run: pytest -q
+        run: python -m pytest -q
+        env:
+          PYTHONPATH: .
       - name: Check import and route registration
+        env:
+          PYTHONPATH: .
         run: python -c "from app.main import app; assert any(r.path == '/api/v1/track/{deezer_id}/stream' for r in app.routes)"
