@@ -1,5 +1,7 @@
 import json
 import re
+from functools import wraps
+from threading import Lock
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 
@@ -13,6 +15,19 @@ from .db import get_db
 from .music_models import CatalogTrack, LyricsCache, RecommendationCache
 
 router = APIRouter(prefix="/api/v1", tags=["music catalog"])
+_SIMILAR_CACHE_LOCK = Lock()
+
+
+def _serialize_similar_requests(handler):
+    @wraps(handler)
+    def wrapped(*args, **kwargs):
+        # The free Render service runs one instance; serialize cache misses so
+        # simultaneous requests do not fan out into duplicate Last.fm lookups.
+        with _SIMILAR_CACHE_LOCK:
+            return handler(*args, **kwargs)
+    return wrapped
+
+
 YT_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
@@ -257,6 +272,7 @@ def _deezer_match(title: str, artist: str, db: Session) -> dict | None:
 
 
 @router.get("/track/{deezer_id}/similar")
+@_serialize_similar_requests
 def track_similar(deezer_id: int, limit: int = Query(default=20, ge=1, le=50), db: Session = Depends(get_db)):
     track = _get_track(deezer_id, db)
     cached = db.scalar(select(RecommendationCache).where(RecommendationCache.track_id == track.id))
