@@ -368,7 +368,7 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
                              if len(output) < 2 or str((item.get("artist") or {}).get("name") or "").casefold()
                              != str((output[-1].get("artist") or {}).get("name") or "").casefold()), 0)
         output.append(remaining.pop(chosen_index))
-    return output, {"seed_count": len(seed_tracks), "seed_failures": seed_failures, "candidate_count": len(candidates), "personalized": bool(events)}
+    return output, {"seed_count": len(seed_tracks), "seed_failures": seed_failures, "candidate_count": len(candidates), "personalized": bool(events) and any(value > 0.05 for value in candidate_affinity.values())}
 
 
 @router.get("/recommendations/feed")
@@ -393,7 +393,7 @@ def recommendation_discover(
     # Discover intentionally favours less familiar artists while retaining taste relevance.
     artists, _, events = _taste(user.id, db)
     fresh = [item for item in pool if str((item.get("artist") or {}).get("name") or "").casefold() not in artists]
-    return {"data": (fresh or pool)[:limit], "personalized": bool(events), "mode": "discovery"}
+    return {"data": (fresh or pool)[:limit], "personalized": diagnostics["personalized"], "mode": "discovery"}
 
 
 @router.get("/tracks/{deezer_id}/radio")
