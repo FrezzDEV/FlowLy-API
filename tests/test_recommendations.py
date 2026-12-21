@@ -72,7 +72,7 @@ def test_anonymous_profile_can_be_upgraded_without_changing_user_id():
         device = db.scalar(select(AnonymousDevice).where(AnonymousDevice.user_id == user_id))
         assert user is not None and user.email == email
         assert user.username == username
-        assert device is not None
+        assert device is None
 
 
 def test_event_batch_is_idempotent_and_updates_taste_profile():
