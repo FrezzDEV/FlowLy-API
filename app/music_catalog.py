@@ -34,12 +34,12 @@ YT_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 def _title_labels(title: str) -> list[str]:
     patterns = {
-        "ai": r"\\b(ai generated|made with ai|suno|udio|ai cover)\\b",
-        "hardstyle": r"\\bhard ?style\\b", "hardtekk": r"\\bhard ?tekk\\b",
-        "slowed": r"\\bslowed\\b", "speed_up": r"\\b(speed ?up|sped ?up)\\b",
-        "reverb": r"\\breverb\\b", "nightcore": r"\\bnightcore\\b",
-        "phonk": r"\\bphonk\\b", "funk": r"\\bfunk\\b",
-        "remix": r"\\b(remix|rework|bootleg)\\b",
+        "ai": r"\b(ai generated|made with ai|suno|udio|ai cover)\b",
+        "hardstyle": r"\bhard ?style\b", "hardtekk": r"\bhard ?tekk\b",
+        "slowed": r"\bslowed\b", "speed_up": r"\b(speed ?up|sped ?up)\b",
+        "reverb": r"\breverb\b", "nightcore": r"\bnightcore\b",
+        "phonk": r"\bphonk\b", "funk": r"\bfunk\b",
+        "remix": r"\b(remix|rework|bootleg)\b",
     }
     return [label for label, pattern in patterns.items() if re.search(pattern, title.casefold())]
 
