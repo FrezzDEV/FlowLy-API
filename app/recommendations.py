@@ -419,6 +419,12 @@ def track_radio(
             data = []
     artists, _, _ = _taste(user.id, db)
     source_artist = seed.artist.casefold()
-    data = [item for item in data if str((item.get("artist") or {}).get("name") or "").casefold() != source_artist]
+    filters = _get_user_filters(user.id, db)
+    seen_isrc: set[str] = set()
+    data = [
+        item for item in data
+        if str((item.get("artist") or {}).get("name") or "").casefold() != source_artist
+        and _passes_filters(item, filters, seen_isrc)
+    ]
     data.sort(key=lambda item: artists.get(str((item.get("artist") or {}).get("name") or "").casefold(), 0), reverse=True)
     return {"seed_deezer_id": deezer_id, "data": data[:limit]}
