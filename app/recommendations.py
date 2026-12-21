@@ -119,6 +119,7 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
     accepted = 0
     duplicates = 0
     missing_tracks = []
+    unknown_event_ids = []
     processed_event_ids = []
     for event in data.events:
         if event.event_type not in EVENT_TYPES:
@@ -137,6 +138,7 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
                 track = _get_track(event.deezer_id, db)
             except HTTPException:
                 missing_tracks.append(event.deezer_id)
+                unknown_event_ids.append(event_uuid)
                 continue
         occurred_at = event.occurred_at or datetime.utcnow()
         if occurred_at.tzinfo is not None:
@@ -167,7 +169,7 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
     profile.genre_weights_json = json.dumps(genres, ensure_ascii=False)
     profile.updated_at = datetime.utcnow()
     db.commit()
-    return {"accepted": accepted, "duplicates": duplicates, "unknown_tracks": missing_tracks, "processed_event_ids": processed_event_ids}
+    return {"accepted": accepted, "duplicates": duplicates, "unknown_tracks": missing_tracks, "unknown_event_ids": unknown_event_ids, "processed_event_ids": processed_event_ids}
 
 
 def _event_signal(event: UserEvent) -> float:
