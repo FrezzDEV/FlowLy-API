@@ -419,8 +419,6 @@ def _candidate_pool(
                     candidate_affinity[item["id"]] = max(
                         candidate_affinity.get(item["id"], 0.0), affinity
                     )
-                    if seed_is_russian:
-                        regional_candidate_ids.add(item["id"])
             except Exception:
                 seed_failures += 1
 
@@ -566,10 +564,11 @@ def _candidate_pool(
 def recommendation_feed(
     limit: int = Query(default=30, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=1000),
+    language: str = Query(default="ru", pattern="^(ru|uk|en)$"),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    pool, diagnostics = _candidate_pool(user, db, limit + offset)
+    pool, diagnostics = _candidate_pool(user, db, limit + offset, language=language)
     page = pool[offset:offset + limit]
     return {"data": page, "limit": limit, "offset": offset, "has_more": offset + limit < len(pool), "personalized": diagnostics["personalized"]}
 
@@ -577,10 +576,11 @@ def recommendation_feed(
 @router.get("/recommendations/discover")
 def recommendation_discover(
     limit: int = Query(default=30, ge=1, le=100),
+    language: str = Query(default="ru", pattern="^(ru|uk|en)$"),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    pool, diagnostics = _candidate_pool(user, db, limit * 2)
+    pool, diagnostics = _candidate_pool(user, db, limit * 2, language=language)
     # Discover intentionally favours less familiar artists while retaining taste relevance.
     artists, _, events = _taste(user.id, db)
     fresh = [item for item in pool if str((item.get("artist") or {}).get("name") or "").casefold() not in artists]
