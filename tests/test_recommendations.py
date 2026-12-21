@@ -246,3 +246,73 @@ def test_existing_account_login_merges_anonymous_device_history():
         assert db.scalar(select(AnonymousDevice).where(
             AnonymousDevice.device_id == guest_credentials["device_id"]
         )) is None
+
+
+def test_russian_seed_prioritizes_artist_radio_and_russian_language_candidates(monkeypatch):
+    auth = client.post("/api/v1/auth/anonymous", json=_device_credentials()).json()
+    user_id = auth["user_id"]
+    suffix = int(uuid.uuid4().hex[:7], 16)
+    seed_id = 1700000000 + suffix
+    russian_id = 1800000000 + suffix
+    western_id = 1900000000 + suffix
+    artist_id = 2000000000 + suffix
+
+    russian_track = {
+        "id": russian_id,
+        "title": "Касание",
+        "isrc": f"RU-{suffix}",
+        "rank": 100000,
+        "artist": {"name": "Мияги"},
+        "album": {"title": "Касание", "cover_xl": ""},
+    }
+    western_track = {
+        "id": western_id,
+        "title": "Something New",
+        "isrc": f"EN-{suffix}",
+        "rank": 900000,
+        "artist": {"name": "Dua Lipa"},
+        "album": {"title": "Something New", "cover_xl": ""},
+    }
+
+    with SessionLocal() as db:
+        seed = CatalogTrack(
+            deezer_id=seed_id,
+            title="Cadillac",
+            artist="MORGENSHTERN",
+            album="Legendary",
+            duration_sec=180,
+            metadata_json=f'{{"artist":{{"id":{artist_id}}}}}',
+        )
+        db.add(seed)
+        db.flush()
+        db.add(UserEvent(
+            event_key=str(uuid.uuid4()),
+            user_id=user_id,
+            catalog_track_id=seed.id,
+            event_type="like",
+            created_at=datetime.utcnow(),
+        ))
+        db.commit()
+
+    monkeypatch.setattr(
+        recommendation_module,
+        "track_similar",
+        lambda deezer_id, limit, db: {"data": [western_track], "tags": []},
+    )
+
+    def fake_deezer(path, params=None, timeout=12):
+        if path == f"/artist/{artist_id}/radio":
+            # Place the western track first to ensure language relevance, not
+            # provider ordering, is what lifts the Russian-language candidate.
+            return {"data": [western_track, russian_track]}
+        return {"data": []}
+
+    monkeypatch.setattr(recommendation_module, "_get_deezer", fake_deezer)
+    response = client.get(
+        "/api/v1/recommendations/feed?language=ru&limit=10",
+        headers={"Authorization": f"Bearer {auth['access_token']}"},
+    )
+
+    assert response.status_code == 200
+    ids = [item["id"] for item in response.json()["data"]]
+    assert ids.index(russian_id) < ids.index(western_id)
