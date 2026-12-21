@@ -150,6 +150,15 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
         ))
         accepted += 1
     db.commit()
+    artists, genres, _ = _taste(user.id, db)
+    profile = db.scalar(select(UserTasteProfile).where(UserTasteProfile.user_id == user.id))
+    if profile is None:
+        profile = UserTasteProfile(user_id=user.id)
+        db.add(profile)
+    profile.artist_weights_json = json.dumps(artists, ensure_ascii=False)
+    profile.genre_weights_json = json.dumps(genres, ensure_ascii=False)
+    profile.updated_at = datetime.utcnow()
+    db.commit()
     return {"accepted": accepted, "duplicates": duplicates, "unknown_tracks": missing_tracks}
 
 
@@ -217,6 +226,15 @@ def _passes_filters(track: dict, filters: UserFilterSettings, seen_isrc: set[str
     if filters.hide_covers and re.search(r"\b(cover|tribute)\b", metadata): return False
     if filters.hide_parodies and re.search(r"\b(parody|parod(y|ies))\b", metadata): return False
     if filters.hide_ai and re.search(r"\b(ai generated|made with ai|suno|udio)\b", metadata): return False
+    if not filters.allow_live and re.search(r"\\b(live|concert)\\b", metadata): return False
+    if not filters.allow_acoustic and re.search(r"\\b(acoustic|unplugged)\\b", metadata): return False
+    if not filters.allow_clean and re.search(r"\\b(clean version|radio edit)\\b", metadata): return False
+    raw = track.get("metadata") if isinstance(track.get("metadata"), dict) else {}
+    if filters.hide_ai and raw.get("is_ai_generated") is True: return False
+    version = str(raw.get("version_type") or "").casefold()
+    if filters.hide_remixes and version == "remix": return False
+    if filters.hide_covers and version == "cover": return False
+    if filters.hide_parodies and version == "parody": return False
     isrc = str(track.get("isrc") or "").strip().upper()
     if filters.hide_duplicates and isrc and isrc in seen_isrc: return False
     if isrc: seen_isrc.add(isrc)
