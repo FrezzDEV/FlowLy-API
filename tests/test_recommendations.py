@@ -87,13 +87,16 @@ def test_event_batch_is_idempotent_and_updates_taste_profile():
         "source": "youtube",
         "played_ms": 180000,
         "duration_ms": 180000,
+        "occurred_at": "2026-12-21T09:30:00Z",
     }]}
     first = client.post("/api/v1/events/batch", headers=headers, json=body)
     assert first.status_code == 200
     assert first.json()["accepted"] == 1
+    assert first.json()["processed_event_ids"] == [event_id]
     second = client.post("/api/v1/events/batch", headers=headers, json=body)
     assert second.status_code == 200
     assert second.json()["duplicates"] == 1
+    assert second.json()["processed_event_ids"] == [event_id]
 
     profile = client.get("/api/v1/me/taste-profile", headers=headers)
     assert profile.status_code == 200
