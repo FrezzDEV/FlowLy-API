@@ -627,7 +627,8 @@ def track_radio(
                     affinities.get(item["id"], 0.0),
                     max(0.65, 1.0 - index / max(1, len(rows)) * 0.35),
                 )
-                regional_ids.add(item["id"])
+                if _regional_match_score(item, language, False) > 0:
+                    regional_ids.add(item["id"])
         except Exception:
             pass
 
