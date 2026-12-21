@@ -31,9 +31,9 @@ def _serialize_similar_requests(handler):
 YT_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
-def _get_deezer(path: str, params: dict | None = None) -> dict:
+def _get_deezer(path: str, params: dict | None = None, timeout: float = 12) -> dict:
     try:
-        response = httpx.get(settings.deezer_api_base_url.rstrip("/") + path, params=params, timeout=12, headers={"User-Agent": "FlowLy/1.0"})
+        response = httpx.get(settings.deezer_api_base_url.rstrip("/") + path, params=params, timeout=timeout, headers={"User-Agent": "FlowLy/1.0"})
         response.raise_for_status()
         data = response.json()
     except (httpx.HTTPError, ValueError) as exc:
@@ -241,7 +241,7 @@ def _lastfm(method: str, params: dict) -> dict:
         raise HTTPException(503, "LASTFM_API_KEY is not configured")
     query = {"method": method, "api_key": settings.lastfm_api_key, "format": "json", **params}
     try:
-        response = httpx.get("https://ws.audioscrobbler.com/2.0/", params=query, timeout=10)
+        response = httpx.get("https://ws.audioscrobbler.com/2.0/", params=query, timeout=6)
         response.raise_for_status()
         data = response.json()
     except (httpx.HTTPError, ValueError) as exc:
@@ -252,7 +252,7 @@ def _lastfm(method: str, params: dict) -> dict:
 
 
 def _deezer_match(title: str, artist: str, db: Session) -> dict | None:
-    data = _get_deezer("/search", {"q": f"{artist} {title}", "limit": 10})
+    data = _get_deezer("/search", {"q": f"{artist} {title}", "limit": 10}, timeout=3)
     candidates = [raw for raw in data.get("data", []) if isinstance(raw, dict)]
     ranked: list[tuple[float, float, float, dict]] = []
     expected_title, expected_artist = _normalise(title), _normalise(artist)
