@@ -93,6 +93,7 @@ def test_event_batch_is_idempotent_and_updates_taste_profile():
     assert first.status_code == 200
     assert first.json()["accepted"] == 1
     assert first.json()["processed_event_ids"] == [event_id]
+    assert first.json()["unknown_event_ids"] == []
     second = client.post("/api/v1/events/batch", headers=headers, json=body)
     assert second.status_code == 200
     assert second.json()["duplicates"] == 1
