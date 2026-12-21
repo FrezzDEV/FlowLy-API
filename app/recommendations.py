@@ -278,7 +278,7 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
         if event.event_type in {"like", "complete", "repeat", "playlist_add", "play"}:
             if event.catalog_track_id not in seeds:
                 seeds.append(event.catalog_track_id)
-        if len(seeds) >= 5:
+        if len(seeds) >= 3:
             break
     seed_tracks = db.scalars(select(CatalogTrack).where(CatalogTrack.id.in_(seeds))).all() if seeds else []
     candidates: dict[int, dict] = {}
@@ -286,7 +286,7 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
     seed_failures = 0
     for seed in seed_tracks:
         try:
-            result = track_similar(seed.deezer_id, min(30, limit * 2), db)
+            result = track_similar(seed.deezer_id, min(10, max(5, limit)), db)
             similar_items = result.get("data", [])
             for index, item in enumerate(similar_items):
                 if isinstance(item, dict) and isinstance(item.get("id"), int):
