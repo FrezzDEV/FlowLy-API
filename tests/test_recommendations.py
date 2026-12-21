@@ -179,3 +179,70 @@ def test_two_anonymous_users_receive_different_seed_based_recommendations(monkey
     assert candidate_b_id not in first_ids
     assert candidate_b_id in second_ids
     assert candidate_a_id not in second_ids
+
+
+def test_existing_account_login_merges_anonymous_device_history():
+    guest_credentials = _device_credentials()
+    guest_auth = client.post("/api/v1/auth/anonymous", json=guest_credentials).json()
+    deezer_id = 1600000000 + int(uuid.uuid4().hex[:7], 16)
+    with SessionLocal() as db:
+        db.add(CatalogTrack(
+            deezer_id=deezer_id,
+            title="Guest History Track",
+            artist="Guest History Artist",
+            album="Guest Album",
+            duration_sec=200,
+            metadata_json="{}",
+        ))
+        db.commit()
+
+    event_id = str(uuid.uuid4())
+    event_response = client.post(
+        "/api/v1/events/batch",
+        headers={"Authorization": f"Bearer {guest_auth['access_token']}"},
+        json={"events": [{
+            "event_id": event_id,
+            "deezer_id": deezer_id,
+            "event_type": "like",
+            "played_ms": 200000,
+            "duration_ms": 200000,
+        }]},
+    )
+    assert event_response.status_code == 200
+    assert event_response.json()["accepted"] == 1
+
+    target_credentials = _device_credentials()
+    target_guest = client.post("/api/v1/auth/anonymous", json=target_credentials).json()
+    email = f"merge-{uuid.uuid4().hex[:12]}@example.com"
+    username = f"merge_{uuid.uuid4().hex[:12]}"
+    upgraded = client.post(
+        "/api/v1/auth/upgrade",
+        headers={"Authorization": f"Bearer {target_guest['access_token']}"},
+        json={"email": email, "username": username, "password": "strong-test-password"},
+    )
+    assert upgraded.status_code == 200
+    account_login = client.post(
+        "/api/v1/auth/login",
+        data={"username": email, "password": "strong-test-password"},
+    )
+    assert account_login.status_code == 200
+
+    merged = client.post(
+        "/api/v1/auth/merge-anonymous",
+        headers={"Authorization": f"Bearer {account_login.json()['access_token']}"},
+        json=guest_credentials,
+    )
+    assert merged.status_code == 200
+    assert merged.json()["merged_events"] == 1
+
+    profile = client.get(
+        "/api/v1/me/taste-profile",
+        headers={"Authorization": f"Bearer {account_login.json()['access_token']}"},
+    )
+    assert profile.status_code == 200
+    assert profile.json()["events_count"] >= 1
+    assert profile.json()["top_artists"][0]["name"] == "guest history artist"
+    with SessionLocal() as db:
+        assert db.scalar(select(AnonymousDevice).where(
+            AnonymousDevice.device_id == guest_credentials["device_id"]
+        )) is None
