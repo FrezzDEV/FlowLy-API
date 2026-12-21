@@ -45,28 +45,33 @@ def test_anonymous_profile_can_be_upgraded_without_changing_user_id():
     created = client.post("/api/v1/auth/anonymous", json=credentials)
     token = created.json()["access_token"]
     user_id = created.json()["user_id"]
+    email = f"upgrade-{uuid.uuid4().hex[:12]}@example.com"
+    username = f"upgrade_{uuid.uuid4().hex[:12]}"
     response = client.post(
         "/api/v1/auth/upgrade",
         headers={"Authorization": f"Bearer {token}"},
         json={
-            "email": f"upgrade-{uuid.uuid4().hex[:12]}@example.com",
-            "username": f"upgrade_{uuid.uuid4().hex[:12]}",
+            "email": email,
+            "username": username,
             "password": "strong-test-password",
         },
     )
     assert response.status_code == 200
     assert response.json()["user_id"] == user_id
     assert response.json()["history_preserved"] is True
+
     login = client.post(
         "/api/v1/auth/login",
-        data={"username": response.json().get("email", "") or f"upgrade-{uuid.uuid4().hex[:12]}@example.com", "password": "strong-test-password"},
+        data={"username": email, "password": "strong-test-password"},
     )
-    # Login is covered separately by the direct stored email below.
+    assert login.status_code == 200
+    assert login.json()["access_token"]
 
     with SessionLocal() as db:
         user = db.get(User, user_id)
         device = db.scalar(select(AnonymousDevice).where(AnonymousDevice.user_id == user_id))
-        assert user is not None and user.email.endswith("@example.com")
+        assert user is not None and user.email == email
+        assert user.username == username
         assert device is not None
 
 
