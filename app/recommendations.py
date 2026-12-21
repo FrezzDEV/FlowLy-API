@@ -763,14 +763,34 @@ def track_radio(
         except Exception:
             pass
 
-    artists, _, _ = _taste(user.id, db)
+    artists, _, events = _taste(user.id, db)
     source_artist = seed.artist.casefold()
+    # Radio must not cycle through tracks the listener has just heard. The
+    # event stream is already ordered newest-first by _taste().
+    recent_play_event_ids = {
+        event.catalog_track_id
+        for event in events
+        if event.event_type in {"play", "complete", "skip"}
+    }
+    recent_deezer_ids = {
+        row.deezer_id
+        for row in db.scalars(
+            select(CatalogTrack).where(
+                CatalogTrack.id.in_(recent_play_event_ids)
+            )
+        ).all()
+    } if recent_play_event_ids else set()
     filters = _get_user_filters(user.id, db)
     seen_isrc: set[str] = set()
     ranked = []
     for deezer_track_id, item in candidates.items():
         artist_name = str((item.get("artist") or {}).get("name") or "")
-        if not artist_name or artist_name.casefold() == source_artist:
+        if (
+            deezer_track_id == seed.deezer_id
+            or deezer_track_id in recent_deezer_ids
+            or not artist_name
+            or artist_name.casefold() == source_artist
+        ):
             continue
         if not _passes_filters(item, filters, seen_isrc):
             continue

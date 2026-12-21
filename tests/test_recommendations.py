@@ -371,3 +371,76 @@ def test_russian_track_radio_prioritizes_artist_radio_candidates(monkeypatch):
     assert response.status_code == 200
     ids = [item["id"] for item in response.json()["data"]]
     assert ids.index(russian_id) < ids.index(western_id)
+
+
+def test_track_radio_excludes_recently_played_tracks(monkeypatch):
+    auth = client.post("/api/v1/auth/anonymous", json=_device_credentials()).json()
+    user_id = auth["user_id"]
+    suffix = int(uuid.uuid4().hex[:7], 16)
+    seed_id = 2500000000 + suffix
+    recent_id = 2600000000 + suffix
+    fresh_id = 2700000000 + suffix
+    artist_id = 2800000000 + suffix
+
+    recent_candidate = {
+        "id": recent_id,
+        "title": "Already Heard",
+        "artist": {"name": "Related Artist"},
+        "album": {"title": "Related Album"},
+    }
+    fresh_candidate = {
+        "id": fresh_id,
+        "title": "Fresh Track",
+        "artist": {"name": "Another Artist"},
+        "album": {"title": "Fresh Album"},
+    }
+
+    with SessionLocal() as db:
+        seed = CatalogTrack(
+            deezer_id=seed_id,
+            title="Seed Track",
+            artist="Seed Artist",
+            album="Seed Album",
+            duration_sec=180,
+            metadata_json=f'{{"artist":{{"id":{artist_id}}}}}',
+        )
+        recent = CatalogTrack(
+            deezer_id=recent_id,
+            title="Already Heard",
+            artist="Related Artist",
+            album="Related Album",
+            duration_sec=180,
+            metadata_json="{}",
+        )
+        db.add_all([seed, recent])
+        db.flush()
+        db.add(UserEvent(
+            event_key=str(uuid.uuid4()),
+            user_id=user_id,
+            catalog_track_id=recent.id,
+            event_type="play",
+            created_at=datetime.utcnow(),
+        ))
+        db.commit()
+
+    monkeypatch.setattr(
+        recommendation_module,
+        "track_similar",
+        lambda deezer_id, limit, db: {"data": [], "tags": []},
+    )
+
+    def fake_deezer(path, params=None, timeout=12):
+        if path == f"/artist/{artist_id}/radio":
+            return {"data": [recent_candidate, fresh_candidate]}
+        return {"data": []}
+
+    monkeypatch.setattr(recommendation_module, "_get_deezer", fake_deezer)
+    response = client.get(
+        f"/api/v1/tracks/{seed_id}/radio?language=ru&limit=10",
+        headers={"Authorization": f"Bearer {auth['access_token']}"},
+    )
+
+    assert response.status_code == 200
+    ids = [item["id"] for item in response.json()["data"]]
+    assert fresh_id in ids
+    assert recent_id not in ids
