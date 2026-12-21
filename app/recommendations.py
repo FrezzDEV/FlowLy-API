@@ -405,7 +405,7 @@ def track_radio(
 ):
     seed = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id))
     if seed is None:
-        raise HTTPException(404, "Seed track is not cached; request its track details first")
+        seed = _get_track(deezer_id, db)
     try:
         result = track_similar(deezer_id, limit, db)
         data = result.get("data", [])
