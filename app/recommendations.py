@@ -13,11 +13,81 @@ from sqlalchemy.orm import Session
 
 from .auth import create_access_token, current_user, hash_password
 from .db import get_db
-from .models import AnonymousDevice, User, UserEvent, UserFilterSettings, UserTasteProfile
-from .music_models import CatalogTrack, RecommendationCache
+from .models import AnonymousDevice, User, UserEvent, UserFilterSettings, UserTasteProfile, UserDiscoveryPreferences
+from .music_models import CatalogTrack, RecommendationCache, TrackAiReport
 from .music_catalog import _cache_track, _get_deezer, _get_track, _public_track, track_similar
 
 router = APIRouter(prefix="/api/v1", tags=["recommendations and identity"])
+
+
+DISCOVERY_TAGS = {"ai", "hardstyle", "hardtekk", "slowed", "speed_up", "reverb", "nightcore", "phonk", "funk", "remix", "cover", "parody", "mashup", "acoustic", "live", "instrumental"}
+TAG_PATTERNS = {
+    "ai": r"\b(ai generated|made with ai|suno|udio|ai cover)\b",
+    "hardstyle": r"\bhard ?style\b", "hardtekk": r"\bhard ?tekk\b",
+    "slowed": r"\bslowed\b", "speed_up": r"\b(speed ?up|sped ?up)\b",
+    "reverb": r"\breverb\b", "nightcore": r"\bnightcore\b",
+    "phonk": r"\bphonk\b", "funk": r"\bfunk\b",
+    "remix": r"\b(remix|rework|bootleg)\b", "cover": r"\b(cover|tribute)\b",
+    "parody": r"\bparody\b", "mashup": r"\bmash ?up\b",
+    "acoustic": r"\b(acoustic|unplugged)\b", "live": r"\b(live|concert)\b",
+    "instrumental": r"\binstrumental\b",
+}
+
+
+class DiscoveryPreferencesIn(BaseModel):
+    preferred_artists: list[str] = Field(default_factory=list, max_length=50)
+    excluded_tags: list[str] = Field(default_factory=list, max_length=30)
+
+
+class AiReportIn(BaseModel):
+    reason: str = Field(default="suspected_ai", pattern=r"^(suspected_ai|incorrect_metadata|other)$")
+    details: str | None = Field(default=None, max_length=1000)
+
+
+def _get_discovery_preferences(user_id: int, db: Session) -> UserDiscoveryPreferences:
+    prefs = db.scalar(select(UserDiscoveryPreferences).where(UserDiscoveryPreferences.user_id == user_id))
+    if prefs is None:
+        prefs = UserDiscoveryPreferences(user_id=user_id)
+        db.add(prefs)
+        db.commit()
+        db.refresh(prefs)
+    return prefs
+
+
+@router.get("/me/discovery-preferences")
+def get_discovery_preferences(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    prefs = _get_discovery_preferences(user.id, db)
+    return {"preferred_artists": json.loads(prefs.preferred_artists_json or "[]"), "excluded_tags": json.loads(prefs.excluded_tags_json or "[]")}
+
+
+@router.put("/me/discovery-preferences")
+def set_discovery_preferences(data: DiscoveryPreferencesIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    prefs = _get_discovery_preferences(user.id, db)
+    artists = list(dict.fromkeys(" ".join(name.split()) for name in data.preferred_artists if name.strip()))[:50]
+    tags = sorted(set(data.excluded_tags) & DISCOVERY_TAGS)
+    prefs.preferred_artists_json = json.dumps(artists, ensure_ascii=False)
+    prefs.excluded_tags_json = json.dumps(tags, ensure_ascii=False)
+    prefs.updated_at = datetime.utcnow()
+    db.commit()
+    return {"preferred_artists": artists, "excluded_tags": tags}
+
+
+@router.get("/artists/search")
+def search_artists(q: str = Query(min_length=1, max_length=100), limit: int = Query(default=20, ge=1, le=30)):
+    result = _get_deezer("/search/artist", {"q": q.strip(), "limit": limit})
+    return {"data": [{"id": item.get("id"), "name": item.get("name"), "picture": item.get("picture_medium") or item.get("picture_big")} for item in result.get("data", []) if isinstance(item, dict) and item.get("id")]}
+
+
+@router.post("/tracks/{deezer_id}/report-ai")
+def report_ai_track(deezer_id: int, data: AiReportIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    track = _get_track(deezer_id, db)
+    existing = db.scalar(select(TrackAiReport.id).where(TrackAiReport.catalog_track_id == track.id, TrackAiReport.user_id == user.id, TrackAiReport.status == "pending"))
+    if existing:
+        return {"accepted": True, "duplicate": True}
+    db.add(TrackAiReport(catalog_track_id=track.id, user_id=user.id, reason=data.reason, details=data.details))
+    db.commit()
+    return {"accepted": True, "duplicate": False}
+
 
 EVENT_TYPES = {"play", "complete", "skip", "like", "unlike", "repeat", "playlist_add", "dislike"}
 EVENT_WEIGHTS = {
@@ -300,6 +370,10 @@ def _passes_filters(track: dict, filters: UserFilterSettings, seen_isrc: set[str
     album = track.get("album") if isinstance(track.get("album"), dict) else {}
     artist = track.get("artist") if isinstance(track.get("artist"), dict) else {}
     metadata = f"{title} {str(album.get('title') or '').casefold()} {str(artist.get('name') or '').casefold()}"
+    for tag in getattr(filters, "excluded_tags", set()):
+        pattern = TAG_PATTERNS.get(tag)
+        if pattern and re.search(pattern, metadata):
+            return False
     if filters.hide_remixes and re.search(r"\b(remix|remixed|rework|bootleg)\b", metadata): return False
     if filters.hide_covers and re.search(r"\b(cover|tribute)\b", metadata): return False
     if filters.hide_parodies and re.search(r"\b(parody|parod(y|ies))\b", metadata): return False
@@ -326,6 +400,9 @@ def _get_user_filters(user_id: int, db: Session) -> UserFilterSettings:
         db.add(filters)
         db.commit()
         db.refresh(filters)
+    prefs = _get_discovery_preferences(user_id, db)
+    filters.excluded_tags = set(json.loads(prefs.excluded_tags_json or "[]"))
+    filters.preferred_artists = {name.casefold() for name in json.loads(prefs.preferred_artists_json or "[]")}
     return filters
 
 
@@ -390,6 +467,28 @@ def _candidate_pool(
     regional_candidate_ids: set[int] = set()
     seed_candidate_ids: set[int] = set()
     seed_failures = 0
+
+    prefs = _get_discovery_preferences(user.id, db)
+    preferred_names = json.loads(prefs.preferred_artists_json or "[]")
+    for preferred_name in preferred_names[:12]:
+        try:
+            artist_search = _get_deezer("/search/artist", {"q": preferred_name, "limit": 3})
+            for artist_row in artist_search.get("data", []):
+                artist_id = artist_row.get("id") if isinstance(artist_row, dict) else None
+                if not isinstance(artist_id, int):
+                    continue
+                radio = _get_deezer(f"/artist/{artist_id}/radio", {"limit": min(30, max(10, limit))})
+                for index, item in enumerate(radio.get("data", [])):
+                    if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                        continue
+                    candidates[item["id"]] = item
+                    seed_candidate_ids.add(item["id"])
+                    candidate_affinity[item["id"]] = max(
+                        candidate_affinity.get(item["id"], 0.0),
+                        max(0.7, 1.0 - index / max(1, len(radio.get("data", []))) * 0.3),
+                    )
+        except Exception:
+            seed_failures += 1
 
     for seed in seed_tracks:
         try:
@@ -496,6 +595,8 @@ def _candidate_pool(
         artist = str((item.get("artist") or {}).get("name") or "").casefold()
         artist_weight = max(0.0, artists.get(artist, 0.0))
         artist_score = min(1.0, artist_weight / 5.0)
+        if artist in getattr(filters, "preferred_artists", set()):
+            artist_score = 1.0
         similarity_score = candidate_affinity.get(deezer_id, 0.0)
         popularity = float(item.get("rank") or 0)
         popularity_score = min(1.0, popularity / 1000000.0)
@@ -551,7 +652,7 @@ def _candidate_pool(
         )
         output.append(remaining.pop(chosen_index))
 
-    personalized = bool(events) and bool(seed_tracks) and bool(seed_candidate_ids)
+    personalized = (bool(events) and bool(seed_tracks) and bool(seed_candidate_ids)) or (bool(preferred_names) and bool(seed_candidate_ids))
     return output, {
         "seed_count": len(seed_tracks),
         "seed_failures": seed_failures,

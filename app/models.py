@@ -148,3 +148,12 @@ class UserTasteProfile(Base):
     artist_weights_json: Mapped[str] = mapped_column(Text, default="{}")
     genre_weights_json: Mapped[str] = mapped_column(Text, default="{}")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class UserDiscoveryPreferences(Base):
+    __tablename__ = "user_discovery_preferences"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
+    preferred_artists_json: Mapped[str] = mapped_column(Text, default="[]")
+    excluded_tags_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
