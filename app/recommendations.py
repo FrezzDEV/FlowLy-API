@@ -280,7 +280,7 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
         if event.event_type in {"like", "complete", "repeat", "playlist_add", "play"}:
             if event.catalog_track_id not in seeds:
                 seeds.append(event.catalog_track_id)
-        if len(seeds) >= 3:
+        if len(seeds) >= 2:
             break
     seed_tracks = db.scalars(select(CatalogTrack).where(CatalogTrack.id.in_(seeds))).all() if seeds else []
     candidates: dict[int, dict] = {}
@@ -288,7 +288,7 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
     seed_failures = 0
     for seed in seed_tracks:
         try:
-            result = track_similar(seed.deezer_id, min(10, max(5, limit)), db)
+            result = track_similar(seed.deezer_id, 5, db)
             similar_items = result.get("data", [])
             for index, item in enumerate(similar_items):
                 if isinstance(item, dict) and isinstance(item.get("id"), int):
@@ -298,7 +298,7 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
         except Exception:
             seed_failures += 1
     # Cold-start and provider-outage fallback: public Deezer chart, with no user-specific tracking.
-    if len(candidates) < limit:
+    if len(candidates) < min(limit, 5):
         try:
             chart = _get_deezer("/chart/0/tracks", {"limit": min(100, max(40, limit * 3))})
             for raw in chart.get("data", []):
