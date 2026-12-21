@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from .auth import create_access_token, current_user, hash_password
@@ -42,6 +42,11 @@ class AnonymousUpgradeIn(BaseModel):
     email: EmailStr
     username: str = Field(min_length=2, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
     password: str = Field(min_length=8, max_length=128)
+
+
+class AnonymousMergeIn(BaseModel):
+    device_id: str = Field(min_length=36, max_length=36)
+    device_secret: str = Field(min_length=32, max_length=256)
 
 
 class EventIn(BaseModel):
@@ -115,6 +120,54 @@ def upgrade_anonymous(data: AnonymousUpgradeIn, user: User = Depends(current_use
     db.delete(device)
     db.commit()
     return {"ok": True, "user_id": user.id, "history_preserved": True}
+
+
+@router.post("/auth/merge-anonymous")
+def merge_anonymous_profile(
+    data: AnonymousMergeIn,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        uuid.UUID(data.device_id)
+    except ValueError as exc:
+        raise HTTPException(422, "device_id must be a UUID") from exc
+    device = db.scalar(select(AnonymousDevice).where(AnonymousDevice.device_id == data.device_id))
+    if device is None:
+        return {"merged_events": 0, "already_claimed": True}
+    if not secrets.compare_digest(device.device_secret_hash, _device_hash(data.device_secret)):
+        raise HTTPException(401, "Invalid device credentials")
+
+    guest_user_id = device.user_id
+    if guest_user_id == user.id:
+        db.delete(device)
+        db.commit()
+        return {"merged_events": 0, "already_claimed": True}
+
+    moved = db.execute(
+        update(UserEvent).where(UserEvent.user_id == guest_user_id).values(user_id=user.id)
+    )
+    db.execute(delete(UserTasteProfile).where(UserTasteProfile.user_id == guest_user_id))
+    guest_filters = db.scalar(select(UserFilterSettings).where(UserFilterSettings.user_id == guest_user_id))
+    account_filters = db.scalar(select(UserFilterSettings).where(UserFilterSettings.user_id == user.id))
+    if guest_filters is not None:
+        if account_filters is None:
+            guest_filters.user_id = user.id
+        else:
+            db.delete(guest_filters)
+    db.delete(device)
+    db.commit()
+
+    artists, genres, _ = _taste(user.id, db)
+    profile = db.scalar(select(UserTasteProfile).where(UserTasteProfile.user_id == user.id))
+    if profile is None:
+        profile = UserTasteProfile(user_id=user.id)
+        db.add(profile)
+    profile.artist_weights_json = json.dumps(artists, ensure_ascii=False)
+    profile.genre_weights_json = json.dumps(genres, ensure_ascii=False)
+    profile.updated_at = datetime.utcnow()
+    db.commit()
+    return {"merged_events": max(0, moved.rowcount or 0), "history_preserved": True}
 
 
 @router.post("/events/batch")
