@@ -4,7 +4,7 @@ import re
 import secrets
 import uuid
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -137,6 +137,8 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
                 missing_tracks.append(event.deezer_id)
                 continue
         occurred_at = event.occurred_at or datetime.utcnow()
+        if occurred_at.tzinfo is not None:
+            occurred_at = occurred_at.astimezone(timezone.utc).replace(tzinfo=None)
         # Reject implausible client timestamps rather than poisoning time-decayed taste weights.
         now = datetime.utcnow()
         if occurred_at < now - timedelta(days=90) or occurred_at > now + timedelta(minutes=10):
