@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from .config import settings
 from .db import get_db
-from .music_models import CatalogTrack, LyricsCache, RecommendationCache
+from .music_models import CatalogTrack, LyricsCache, RecommendationCache, TrackLabel
 
 router = APIRouter(prefix="/api/v1", tags=["music catalog"])
 _SIMILAR_CACHE_LOCK = Lock()
@@ -29,6 +29,19 @@ def _serialize_similar_requests(handler):
 
 
 YT_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+
+def _title_labels(title: str) -> list[str]:
+    patterns = {
+        "ai": r"\\b(ai generated|made with ai|suno|udio|ai cover)\\b",
+        "hardstyle": r"\\bhard ?style\\b", "hardtekk": r"\\bhard ?tekk\\b",
+        "slowed": r"\\bslowed\\b", "speed_up": r"\\b(speed ?up|sped ?up)\\b",
+        "reverb": r"\\breverb\\b", "nightcore": r"\\bnightcore\\b",
+        "phonk": r"\\bphonk\\b", "funk": r"\\bfunk\\b",
+        "remix": r"\\b(remix|rework|bootleg)\\b",
+    }
+    return [label for label, pattern in patterns.items() if re.search(pattern, title.casefold())]
 
 
 def _get_deezer(path: str, params: dict | None = None, timeout: float = 12) -> dict:
@@ -70,6 +83,11 @@ def _cache_track(raw: dict, db: Session) -> CatalogTrack:
             setattr(item, key, value)
     db.commit()
     db.refresh(item)
+    known = {row.label for row in db.scalars(select(TrackLabel).where(TrackLabel.catalog_track_id == item.id)).all()}
+    for label in _title_labels(item.title):
+        if label not in known:
+            db.add(TrackLabel(catalog_track_id=item.id, label=label, source="title_rule", confidence=0.95))
+    db.commit()
     return item
 
 
@@ -101,13 +119,48 @@ def search_tracks(
     q: str = Query(default="", max_length=200),
     limit: int = Query(default=25, ge=1, le=50),
     index: int = Query(default=0, ge=0, le=10000),
+    provider: str = Query(default="all", pattern="^(all|deezer|youtube)$"),
     db: Session = Depends(get_db),
 ):
     if not q.strip():
         return {"data": []}
-    data = _get_deezer("/search", {"q": q.strip(), "limit": limit, "index": index})
-    items = [_cache_track(raw, db) for raw in data.get("data", []) if isinstance(raw, dict)]
-    return {"data": [_public_track(item) for item in items]}
+    output = []
+    seen = set()
+    if provider in {"all", "deezer"}:
+        data = _get_deezer("/search", {"q": q.strip(), "limit": limit, "index": index})
+        for raw in data.get("data", []):
+            if isinstance(raw, dict):
+                item = _cache_track(raw, db)
+                if item.deezer_id not in seen:
+                    output.append(_public_track(item))
+                    seen.add(item.deezer_id)
+    if provider in {"all", "youtube"}:
+        try:
+            from ytmusicapi import YTMusic
+            candidates = YTMusic().search(q.strip(), filter="songs", limit=min(25, limit))
+        except Exception as exc:
+            if provider == "youtube":
+                raise HTTPException(503, "YouTube Music search is temporarily unavailable") from exc
+            candidates = []
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            artist_rows = candidate.get("artists") or []
+            artist = ", ".join(str(row.get("name", "")) for row in artist_rows if isinstance(row, dict))
+            title = str(candidate.get("title") or "").strip()
+            if not title or not artist:
+                continue
+            try:
+                matched = _deezer_match(title, artist, db)
+            except HTTPException:
+                matched = None
+            if matched and matched.get("id") not in seen:
+                matched["search_source"] = "youtube_music"
+                output.append(matched)
+                seen.add(matched["id"])
+            if len(output) >= limit:
+                break
+    return {"data": output[:limit], "providers": ["deezer", "youtube_music"] if provider == "all" else [provider]}
 
 
 @router.get("/chart")
