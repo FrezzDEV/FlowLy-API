@@ -22,15 +22,15 @@ router = APIRouter(prefix="/api/v1", tags=["recommendations and identity"])
 
 DISCOVERY_TAGS = {"ai", "hardstyle", "hardtekk", "slowed", "speed_up", "reverb", "nightcore", "phonk", "funk", "remix", "cover", "parody", "mashup", "acoustic", "live", "instrumental"}
 TAG_PATTERNS = {
-    "ai": r"\\b(ai generated|made with ai|suno|udio|ai cover)\\b",
-    "hardstyle": r"\\bhard ?style\\b", "hardtekk": r"\\bhard ?tekk\\b",
-    "slowed": r"\\bslowed\\b", "speed_up": r"\\b(speed ?up|sped ?up)\\b",
-    "reverb": r"\\breverb\\b", "nightcore": r"\\bnightcore\\b",
-    "phonk": r"\\bphonk\\b", "funk": r"\\bfunk\\b",
-    "remix": r"\\b(remix|rework|bootleg)\\b", "cover": r"\\b(cover|tribute)\\b",
-    "parody": r"\\bparody\\b", "mashup": r"\\bmash ?up\\b",
-    "acoustic": r"\\b(acoustic|unplugged)\\b", "live": r"\\b(live|concert)\\b",
-    "instrumental": r"\\binstrumental\\b",
+    "ai": r"\b(ai generated|made with ai|suno|udio|ai cover)\b",
+    "hardstyle": r"\bhard ?style\b", "hardtekk": r"\bhard ?tekk\b",
+    "slowed": r"\bslowed\b", "speed_up": r"\b(speed ?up|sped ?up)\b",
+    "reverb": r"\breverb\b", "nightcore": r"\bnightcore\b",
+    "phonk": r"\bphonk\b", "funk": r"\bfunk\b",
+    "remix": r"\b(remix|rework|bootleg)\b", "cover": r"\b(cover|tribute)\b",
+    "parody": r"\bparody\b", "mashup": r"\bmash ?up\b",
+    "acoustic": r"\b(acoustic|unplugged)\b", "live": r"\b(live|concert)\b",
+    "instrumental": r"\binstrumental\b",
 }
 
 
