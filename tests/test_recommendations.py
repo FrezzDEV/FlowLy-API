@@ -316,3 +316,58 @@ def test_russian_seed_prioritizes_artist_radio_and_russian_language_candidates(m
     assert response.status_code == 200
     ids = [item["id"] for item in response.json()["data"]]
     assert ids.index(russian_id) < ids.index(western_id)
+
+
+def test_russian_track_radio_prioritizes_artist_radio_candidates(monkeypatch):
+    auth = client.post("/api/v1/auth/anonymous", json=_device_credentials()).json()
+    suffix = int(uuid.uuid4().hex[:7], 16)
+    seed_id = 2100000000 + suffix
+    artist_id = 2200000000 + suffix
+    russian_id = 2300000000 + suffix
+    western_id = 2400000000 + suffix
+
+    russian_track = {
+        "id": russian_id,
+        "title": "Касание",
+        "isrc": f"RU-RADIO-{suffix}",
+        "artist": {"name": "Мияги"},
+        "album": {"title": "Касание"},
+    }
+    western_track = {
+        "id": western_id,
+        "title": "Something New",
+        "isrc": f"EN-RADIO-{suffix}",
+        "artist": {"name": "Dua Lipa"},
+        "album": {"title": "Something New"},
+    }
+
+    with SessionLocal() as db:
+        db.add(CatalogTrack(
+            deezer_id=seed_id,
+            title="Cadillac",
+            artist="MORGENSHTERN",
+            album="Legendary",
+            duration_sec=180,
+            metadata_json=f'{{"artist":{{"id":{artist_id}}}}}',
+        ))
+        db.commit()
+
+    monkeypatch.setattr(
+        recommendation_module,
+        "track_similar",
+        lambda deezer_id, limit, db: {"data": [western_track], "tags": []},
+    )
+
+    def fake_deezer(path, params=None, timeout=12):
+        if path == f"/artist/{artist_id}/radio":
+            return {"data": [western_track, russian_track]}
+        return {"data": []}
+
+    monkeypatch.setattr(recommendation_module, "_get_deezer", fake_deezer)
+    response = client.get(
+        f"/api/v1/tracks/{seed_id}/radio?language=ru&limit=10",
+        headers={"Authorization": f"Bearer {auth['access_token']}"},
+    )
+    assert response.status_code == 200
+    ids = [item["id"] for item in response.json()["data"]]
+    assert ids.index(russian_id) < ids.index(western_id)
