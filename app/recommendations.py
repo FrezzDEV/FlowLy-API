@@ -329,7 +329,50 @@ def _get_user_filters(user_id: int, db: Session) -> UserFilterSettings:
     return filters
 
 
-def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], dict]:
+_RUSSIAN_TAG_MARKERS = (
+    "russian", "russia", "русский", "русская", "русское", "русскоязыч",
+    "russian rap", "russian hip hop", "russian hip-hop", "russian pop",
+    "русский рэп", "русский хип-хоп",
+)
+
+
+def _has_cyrillic(value: object) -> bool:
+    return bool(re.search(r"[\\u0400-\\u04FF]", str(value or "")))
+
+
+def _is_russian_tag(name: object) -> bool:
+    tag = re.sub(r"[^a-zа-яё0-9]+", " ", str(name or "").casefold()).strip()
+    return any(marker in tag for marker in _RUSSIAN_TAG_MARKERS)
+
+
+def _regional_match_score(track: dict, language: str, regional_candidate: bool) -> float:
+    if language not in {"ru", "uk"}:
+        return 0.0
+    if regional_candidate:
+        return 1.0
+    artist = track.get("artist") if isinstance(track.get("artist"), dict) else {}
+    album = track.get("album") if isinstance(track.get("album"), dict) else {}
+    artist_name = str(artist.get("name") or "")
+    title = str(track.get("title") or "")
+    album_title = str(album.get("title") or "")
+    if _has_cyrillic(artist_name):
+        return 1.0
+    if _has_cyrillic(title):
+        return 0.9
+    if _has_cyrillic(album_title):
+        return 0.65
+    artist_country = str(artist.get("country") or "").casefold()
+    if artist_country in {"russia", "ru", "ukraine", "ua", "belarus", "by", "kazakhstan", "kz"}:
+        return 1.0
+    return 0.0
+
+
+def _candidate_pool(
+    user: User,
+    db: Session,
+    limit: int,
+    language: str = "ru",
+) -> tuple[list[dict], dict]:
     artists, genres, events = _taste(user.id, db)
     seeds = []
     for event in events:
@@ -338,32 +381,86 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
                 seeds.append(event.catalog_track_id)
         if len(seeds) >= 2:
             break
-    seed_tracks = db.scalars(select(CatalogTrack).where(CatalogTrack.id.in_(seeds))).all() if seeds else []
+    seed_tracks = db.scalars(
+        select(CatalogTrack).where(CatalogTrack.id.in_(seeds))
+    ).all() if seeds else []
+
     candidates: dict[int, dict] = {}
     candidate_affinity: dict[int, float] = {}
+    regional_candidate_ids: set[int] = set()
     seed_failures = 0
+
     for seed in seed_tracks:
+        seed_is_russian = language == "ru" or _has_cyrillic(
+            f"{seed.title} {seed.artist} {seed.album}"
+        )
+        try:
+            raw_metadata = json.loads(seed.metadata_json or "{}")
+        except (TypeError, ValueError):
+            raw_metadata = {}
+        seed_artist = raw_metadata.get("artist") if isinstance(raw_metadata.get("artist"), dict) else {}
+        seed_artist_id = seed_artist.get("id")
+
+        # Deezer's track radio is generated from the server's region. Querying
+        # the seed artist's Smart Radio as well adds artist-neighbour candidates,
+        # which is especially important for Russian-language catalog seeds.
+        if isinstance(seed_artist_id, int) and seed_artist_id > 0:
+            try:
+                artist_radio = _get_deezer(
+                    f"/artist/{seed_artist_id}/radio",
+                    {"limit": min(30, max(10, limit))},
+                )
+                radio_items = artist_radio.get("data", [])
+                for index, item in enumerate(radio_items):
+                    if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                        continue
+                    candidates[item["id"]] = item
+                    affinity = max(0.65, 1.0 - index / max(1, len(radio_items)) * 0.35)
+                    candidate_affinity[item["id"]] = max(
+                        candidate_affinity.get(item["id"], 0.0), affinity
+                    )
+                    if seed_is_russian:
+                        regional_candidate_ids.add(item["id"])
+            except Exception:
+                seed_failures += 1
+
         try:
             result = track_similar(seed.deezer_id, 5, db)
             similar_items = result.get("data", [])
+            russian_tags = any(
+                _is_russian_tag(tag.get("name"))
+                for tag in result.get("tags", [])
+                if isinstance(tag, dict)
+            )
             for index, item in enumerate(similar_items):
-                if isinstance(item, dict) and isinstance(item.get("id"), int):
-                    candidates[item["id"]] = item
-                    affinity = 1.0 - (index / max(1, len(similar_items)))
-                    candidate_affinity[item["id"]] = max(candidate_affinity.get(item["id"], 0.0), affinity)
+                if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                    continue
+                candidates[item["id"]] = item
+                affinity = 1.0 - (index / max(1, len(similar_items)))
+                candidate_affinity[item["id"]] = max(
+                    candidate_affinity.get(item["id"], 0.0), affinity
+                )
+                if russian_tags:
+                    regional_candidate_ids.add(item["id"])
         except Exception:
             seed_failures += 1
-    # Cold-start and provider-outage fallback: public Deezer chart, with no user-specific tracking.
-    if len(candidates) < min(limit, 12):
+
+    # Keep the global chart as a cold-start/outage fallback only. Mixing it
+    # into a working seed radio dilutes regional recommendations with tracks
+    # selected for the backend server's geography.
+    if not seed_tracks or not candidates:
         try:
-            chart = _get_deezer("/chart/0/tracks", {"limit": min(100, max(40, limit * 3))})
+            chart = _get_deezer(
+                "/chart/0/tracks",
+                {"limit": min(100, max(40, limit * 3))},
+            )
             for raw in chart.get("data", []):
                 if isinstance(raw, dict) and isinstance(raw.get("id"), int):
                     candidates.setdefault(raw["id"], raw)
                     candidate_affinity.setdefault(raw["id"], 0.05)
         except Exception:
             pass
-    # Re-read the taste profile after Last.fm lookups have populated tag caches.
+
     artists, genres, events = _taste(user.id, db)
     profile = db.scalar(select(UserTasteProfile).where(UserTasteProfile.user_id == user.id))
     if profile is None:
@@ -374,13 +471,18 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
     profile.updated_at = datetime.utcnow()
     db.commit()
 
-    recent_ids = {e.catalog_track_id for e in events[:40]}
+    recent_ids = {event.catalog_track_id for event in events[:40]}
     recent_deezer_ids = {
-        row.deezer_id for row in db.scalars(select(CatalogTrack).where(CatalogTrack.id.in_(recent_ids))).all()
+        row.deezer_id
+        for row in db.scalars(
+            select(CatalogTrack).where(CatalogTrack.id.in_(recent_ids))
+        ).all()
     } if recent_ids else set()
     liked_deezer_ids = {
-        row.deezer_id for row in db.scalars(
-            select(CatalogTrack).join(UserEvent, UserEvent.catalog_track_id == CatalogTrack.id)
+        row.deezer_id
+        for row in db.scalars(
+            select(CatalogTrack)
+            .join(UserEvent, UserEvent.catalog_track_id == CatalogTrack.id)
             .where(UserEvent.user_id == user.id, UserEvent.event_type == "like")
         ).all()
     }
@@ -403,28 +505,61 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
         genre = album.get("genre") or item.get("genre")
         if isinstance(genre, dict):
             genre = genre.get("name")
-        genre_score = min(1.0, max(0.0, genres.get(str(genre).casefold(), 0.0)) / 3.0) if genre else 0.0
+        genre_score = (
+            min(1.0, max(0.0, genres.get(str(genre).casefold(), 0.0)) / 3.0)
+            if genre else 0.0
+        )
         novelty_score = 1.0 if artist_weight <= 0 else max(0.1, 1.0 - artist_score)
         exploration_score = 1.0 if artist not in artists else 0.25
-        score = (
-            artist_score * 0.30
-            + similarity_score * 0.25
-            + genre_score * 0.10
-            + popularity_score * 0.05
-            + novelty_score * 0.15
-            + exploration_score * 0.15
+        regional_score = _regional_match_score(
+            item,
+            language,
+            deezer_id in regional_candidate_ids,
         )
+
+        if language in {"ru", "uk"}:
+            score = (
+                artist_score * 0.25
+                + similarity_score * 0.20
+                + genre_score * 0.10
+                + popularity_score * 0.05
+                + novelty_score * 0.10
+                + exploration_score * 0.05
+                + regional_score * 0.25
+            )
+        else:
+            score = (
+                artist_score * 0.30
+                + similarity_score * 0.25
+                + genre_score * 0.10
+                + popularity_score * 0.05
+                + novelty_score * 0.15
+                + exploration_score * 0.15
+            )
         ranked.append((score, item))
+
     ranked.sort(key=lambda pair: pair[0], reverse=True)
-    # Artist diversity: no more than two consecutive tracks by the same artist.
     output = []
     remaining = [item for _, item in ranked]
     while remaining and len(output) < max(limit * 4, limit):
-        chosen_index = next((i for i, item in enumerate(remaining)
-                             if len(output) < 2 or str((item.get("artist") or {}).get("name") or "").casefold()
-                             != str((output[-1].get("artist") or {}).get("name") or "").casefold()), 0)
+        chosen_index = next(
+            (
+                index for index, item in enumerate(remaining)
+                if len(output) < 2
+                or str((item.get("artist") or {}).get("name") or "").casefold()
+                != str((output[-1].get("artist") or {}).get("name") or "").casefold()
+            ),
+            0,
+        )
         output.append(remaining.pop(chosen_index))
-    return output, {"seed_count": len(seed_tracks), "seed_failures": seed_failures, "candidate_count": len(candidates), "personalized": bool(events) and any(value > 0.05 for value in candidate_affinity.values())}
+
+    personalized = bool(events) and bool(seed_tracks) and bool(candidates)
+    return output, {
+        "seed_count": len(seed_tracks),
+        "seed_failures": seed_failures,
+        "candidate_count": len(candidates),
+        "personalized": personalized,
+    }
 
 
 @router.get("/recommendations/feed")
