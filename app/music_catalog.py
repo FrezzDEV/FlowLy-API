@@ -3,6 +3,7 @@ import re
 from functools import wraps
 from threading import Lock
 from datetime import datetime, timedelta
+from time import sleep
 from difflib import SequenceMatcher
 
 import httpx
@@ -16,6 +17,7 @@ from .music_models import CatalogTrack, LyricsCache, RecommendationCache, TrackL
 
 router = APIRouter(prefix="/api/v1", tags=["music catalog"])
 _SIMILAR_CACHE_LOCK = Lock()
+_STREAM_LOOKUP_LOCK = Lock()
 
 
 def _serialize_similar_requests(handler):
@@ -45,15 +47,39 @@ def _title_labels(title: str) -> list[str]:
 
 
 def _get_deezer(path: str, params: dict | None = None, timeout: float = 12) -> dict:
-    try:
-        response = httpx.get(settings.deezer_api_base_url.rstrip("/") + path, params=params, timeout=timeout, headers={"User-Agent": "FlowLy/1.0"})
-        response.raise_for_status()
-        data = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(502, f"Deezer request failed: {exc}") from exc
-    if not isinstance(data, dict) or data.get("error"):
-        raise HTTPException(502, "Deezer returned an invalid response")
-    return data
+    last_error = None
+    for attempt in range(3):
+        try:
+            response = httpx.get(
+                settings.deezer_api_base_url.rstrip("/") + path,
+                params=params,
+                timeout=timeout,
+                headers={"User-Agent": "FlowLy/1.0"},
+            )
+            if response.status_code in {429, 500, 502, 503, 504} and attempt < 2:
+                sleep(0.35 * (attempt + 1))
+                continue
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict) or data.get("error"):
+                raise ValueError("Deezer returned an invalid response")
+            return data
+        except (httpx.HTTPError, ValueError) as exc:
+            last_error = exc
+            if attempt < 2:
+                sleep(0.35 * (attempt + 1))
+                continue
+    raise HTTPException(502, f"Deezer request failed after retries: {last_error}") from last_error
+
+
+def _serialize_stream_lookups(handler):
+    @wraps(handler)
+    def wrapped(*args, **kwargs):
+        # A single Render instance should not fan out several uncached
+        # YouTube Music lookups when the user skips tracks rapidly.
+        with _STREAM_LOOKUP_LOCK:
+            return handler(*args, **kwargs)
+    return wrapped
 
 
 def _cache_track(raw: dict, db: Session) -> CatalogTrack:
@@ -223,6 +249,7 @@ def _match_youtube_music(track: CatalogTrack) -> str:
 
 
 @router.get("/track/{deezer_id}/stream")
+@_serialize_stream_lookups
 def track_stream_id(
     deezer_id: int,
     refresh: bool = Query(default=False),
