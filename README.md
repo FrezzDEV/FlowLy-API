@@ -84,6 +84,26 @@ The API never fetches, stores, proxies, or returns audio bytes or stream URLs. T
 
 Downloads are intentionally **disabled** until FlowLy storage is ready. The endpoint returns HTTP `503` rather than redirecting users to an external website.
 
+## Anonymous profiles and personalized recommendations
+
+Registration is optional. On first launch the Android client generates a UUID device ID and a cryptographically random device secret, then calls `POST /api/v1/auth/anonymous`. The API creates one anonymous user profile per device and returns a bearer token. Repeating the request with the same device credentials returns the existing profile; an incorrect secret is rejected.
+
+A guest can convert the same profile to a registered account with `POST /api/v1/auth/upgrade`. The user ID and associated listening events remain unchanged, so history and recommendation signals are preserved.
+
+### Recommendation API
+
+- `POST /api/v1/auth/anonymous` — create or restore an anonymous device profile.
+- `POST /api/v1/auth/upgrade` — add email, username and password to a guest profile.
+- `POST /api/v1/events/batch` — idempotent batch ingestion of play, complete, skip, like, unlike, repeat, playlist_add and dislike events.
+- `GET /api/v1/me/taste-profile` — calculated artist and genre preference weights.
+- `GET /api/v1/recommendations/feed` — personalized feed with pagination.
+- `GET /api/v1/recommendations/discover` — discovery feed that favours unfamiliar artists.
+- `GET /api/v1/tracks/{deezer_id}/radio` — similar-track radio for a seed track.
+
+Events are associated with the cached Deezer catalog identity, not a provider-specific stream URL. The API never proxies audio. Event batches are deduplicated by client-generated UUID event IDs. Artist and genre signals use positive and negative feedback with 30-day half-life decay. Candidate retrieval uses Last.fm similar tracks where configured and falls back to Deezer radio/chart data.
+
+The initial recommendation engine is deterministic and rule-based; it does not claim to train a machine-learning model. New tables (`anonymous_devices`, `user_events`, `user_taste_profiles`) are created by SQLAlchemy metadata initialization on startup. Existing user, history, favorite and filter tables are preserved.
+
 ## Run locally
 
 ```bash
