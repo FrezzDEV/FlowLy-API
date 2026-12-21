@@ -93,7 +93,8 @@ A guest can convert the same profile to a registered account with `POST /api/v1/
 ### Recommendation API
 
 - `POST /api/v1/auth/anonymous` — create or restore an anonymous device profile.
-- `POST /api/v1/auth/upgrade` — add email, username and password to a guest profile.
+- `POST /api/v1/auth/upgrade` — add email, username and password to a guest profile while preserving its user ID.
+- `POST /api/v1/auth/merge-anonymous` — transfer a second device's anonymous listening events into an existing signed-in account.
 - `POST /api/v1/events/batch` — idempotent batch ingestion of play, complete, skip, like, unlike, repeat, playlist_add and dislike events.
 - `GET /api/v1/me/taste-profile` — calculated artist and genre preference weights.
 - `GET /api/v1/recommendations/feed` — personalized feed with pagination.
