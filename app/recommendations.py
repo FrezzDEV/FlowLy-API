@@ -591,31 +591,103 @@ def recommendation_discover(
 def track_radio(
     deezer_id: int,
     limit: int = Query(default=30, ge=1, le=100),
+    language: str = Query(default="ru", pattern="^(ru|uk|en)$"),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
     seed = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id))
     if seed is None:
         seed = _get_track(deezer_id, db)
+
+    candidates: dict[int, dict] = {}
+    affinities: dict[int, float] = {}
+    regional_ids: set[int] = set()
+    seed_metadata = {}
     try:
-        result = track_similar(deezer_id, limit, db)
-        data = result.get("data", [])
+        seed_metadata = json.loads(seed.metadata_json or "{}")
+    except (TypeError, ValueError):
+        pass
+    seed_artist = seed_metadata.get("artist") if isinstance(seed_metadata.get("artist"), dict) else {}
+    seed_artist_id = seed_artist.get("id")
+
+    # Artist Radio is a second, region-sensitive candidate source. It helps
+    # avoid returning only the server region's global track-radio results.
+    if isinstance(seed_artist_id, int) and seed_artist_id > 0:
+        try:
+            artist_radio = _get_deezer(
+                f"/artist/{seed_artist_id}/radio",
+                {"limit": min(50, max(20, limit))},
+            )
+            rows = artist_radio.get("data", [])
+            for index, item in enumerate(rows):
+                if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                    continue
+                candidates[item["id"]] = item
+                affinities[item["id"]] = max(
+                    affinities.get(item["id"], 0.0),
+                    max(0.65, 1.0 - index / max(1, len(rows)) * 0.35),
+                )
+                if _regional_match_score(item, language, False) > 0:
+                    regional_ids.add(item["id"])
+        except Exception:
+            pass
+
+    try:
+        similar = track_similar(deezer_id, min(50, max(1, limit)), db)
+        rows = similar.get("data", [])
+        for index, item in enumerate(rows):
+            if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                continue
+            candidates.setdefault(item["id"], item)
+            affinity = 1.0 - index / max(1, len(rows))
+            affinities[item["id"]] = max(affinities.get(item["id"], 0.0), affinity)
+            if any(
+                _is_russian_tag(tag.get("name"))
+                for tag in similar.get("tags", [])
+                if isinstance(tag, dict)
+            ):
+                regional_ids.add(item["id"])
     except Exception:
-        data = []
-    if not data:
+        pass
+
+    if not candidates:
         try:
             raw = _get_deezer(f"/track/{deezer_id}/radio", {"limit": limit})
-            data = [_public_track(_cache_track(item, db)) for item in raw.get("data", []) if isinstance(item, dict)]
+            rows = raw.get("data", [])
+            for index, item in enumerate(rows):
+                if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                    continue
+                candidates[item["id"]] = item
+                affinities[item["id"]] = 1.0 - index / max(1, len(rows))
         except Exception:
-            data = []
+            pass
+
     artists, _, _ = _taste(user.id, db)
     source_artist = seed.artist.casefold()
     filters = _get_user_filters(user.id, db)
     seen_isrc: set[str] = set()
-    data = [
-        item for item in data
-        if str((item.get("artist") or {}).get("name") or "").casefold() != source_artist
-        and _passes_filters(item, filters, seen_isrc)
-    ]
-    data.sort(key=lambda item: artists.get(str((item.get("artist") or {}).get("name") or "").casefold(), 0), reverse=True)
+    ranked = []
+    for deezer_track_id, item in candidates.items():
+        artist_name = str((item.get("artist") or {}).get("name") or "")
+        if not artist_name or artist_name.casefold() == source_artist:
+            continue
+        if not _passes_filters(item, filters, seen_isrc):
+            continue
+        artist_weight = max(0.0, artists.get(artist_name.casefold(), 0.0))
+        taste_score = min(1.0, artist_weight / 5.0)
+        regional_score = _regional_match_score(
+            item,
+            language,
+            deezer_track_id in regional_ids,
+        )
+        similarity_score = affinities.get(deezer_track_id, 0.0)
+        if language in {"ru", "uk"}:
+            score = taste_score * 0.25 + similarity_score * 0.30 + regional_score * 0.45
+        else:
+            score = taste_score * 0.55 + similarity_score * 0.45
+        ranked.append((score, item))
+
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    data = [item for _, item in ranked]
     return {"seed_deezer_id": deezer_id, "data": data[:limit]}
+
