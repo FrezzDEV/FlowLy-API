@@ -127,7 +127,8 @@ def search_tracks(
     output = []
     seen = set()
     if provider in {"all", "deezer"}:
-        data = _get_deezer("/search", {"q": q.strip(), "limit": limit, "index": index})
+        deezer_limit = max(1, limit // 2) if provider == "all" else limit
+        data = _get_deezer("/search", {"q": q.strip(), "limit": deezer_limit, "index": index})
         for raw in data.get("data", []):
             if isinstance(raw, dict):
                 item = _cache_track(raw, db)
@@ -137,7 +138,7 @@ def search_tracks(
     if provider in {"all", "youtube"}:
         try:
             from ytmusicapi import YTMusic
-            candidates = YTMusic().search(q.strip(), filter="songs", limit=min(25, limit))
+            candidates = YTMusic().search(q.strip(), filter="songs", limit=min(12, limit))
         except Exception as exc:
             if provider == "youtube":
                 raise HTTPException(503, "YouTube Music search is temporarily unavailable") from exc
