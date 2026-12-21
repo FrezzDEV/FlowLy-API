@@ -282,13 +282,17 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
             break
     seed_tracks = db.scalars(select(CatalogTrack).where(CatalogTrack.id.in_(seeds))).all() if seeds else []
     candidates: dict[int, dict] = {}
+    candidate_affinity: dict[int, float] = {}
     seed_failures = 0
     for seed in seed_tracks:
         try:
             result = track_similar(seed.deezer_id, min(30, limit * 2), db)
-            for item in result.get("data", []):
+            similar_items = result.get("data", [])
+            for index, item in enumerate(similar_items):
                 if isinstance(item, dict) and isinstance(item.get("id"), int):
                     candidates[item["id"]] = item
+                    affinity = 1.0 - (index / max(1, len(similar_items)))
+                    candidate_affinity[item["id"]] = max(candidate_affinity.get(item["id"], 0.0), affinity)
         except Exception:
             seed_failures += 1
     # Cold-start and provider-outage fallback: public Deezer chart, with no user-specific tracking.
@@ -297,7 +301,8 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
             chart = _get_deezer("/chart/0/tracks", {"limit": min(100, max(40, limit * 3))})
             for raw in chart.get("data", []):
                 if isinstance(raw, dict) and isinstance(raw.get("id"), int):
-                    candidates[raw["id"]] = raw
+                    candidates.setdefault(raw["id"], raw)
+                    candidate_affinity.setdefault(raw["id"], 0.05)
         except Exception:
             pass
     # Re-read the taste profile after Last.fm lookups have populated tag caches.
@@ -331,11 +336,26 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
         if not _passes_filters(item, filters, seen_isrc):
             continue
         artist = str((item.get("artist") or {}).get("name") or "").casefold()
-        artist_score = max(0.0, artists.get(artist, 0.0))
+        artist_weight = max(0.0, artists.get(artist, 0.0))
+        artist_score = min(1.0, artist_weight / 5.0)
+        similarity_score = candidate_affinity.get(deezer_id, 0.0)
         popularity = float(item.get("rank") or 0)
         popularity_score = min(1.0, popularity / 1000000.0)
-        seed_score = 1.0 if seed_tracks else 0.0
-        score = min(1.0, artist_score / 5.0) * 0.40 + seed_score * 0.40 + popularity_score * 0.10 + 0.10
+        album = item.get("album") if isinstance(item.get("album"), dict) else {}
+        genre = album.get("genre") or item.get("genre")
+        if isinstance(genre, dict):
+            genre = genre.get("name")
+        genre_score = min(1.0, max(0.0, genres.get(str(genre).casefold(), 0.0)) / 3.0) if genre else 0.0
+        novelty_score = 1.0 if artist_weight <= 0 else max(0.1, 1.0 - artist_score)
+        exploration_score = 1.0 if artist not in artists else 0.25
+        score = (
+            artist_score * 0.30
+            + similarity_score * 0.25
+            + genre_score * 0.10
+            + popularity_score * 0.05
+            + novelty_score * 0.15
+            + exploration_score * 0.15
+        )
         ranked.append((score, item))
     ranked.sort(key=lambda pair: pair[0], reverse=True)
     # Artist diversity: no more than two consecutive tracks by the same artist.
