@@ -7,7 +7,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./flowly.db"
     jwt_secret: str = "change-this-in-production"
     jwt_algorithm: str = "HS256"
-    access_token_expire_minutes: int = 10080
+    access_token_expire_minutes: int = 43200
     cors_origins: str = "http://localhost:3000"
     downloads_enabled: bool = False
     deezer_api_base_url: str = "https://api.deezer.com"
