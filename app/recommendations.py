@@ -652,7 +652,7 @@ def _candidate_pool(
         )
         output.append(remaining.pop(chosen_index))
 
-    personalized = bool(events) and bool(seed_tracks) and bool(seed_candidate_ids)
+    personalized = (bool(events) and bool(seed_tracks) and bool(seed_candidate_ids)) or (bool(preferred_names) and bool(seed_candidate_ids))
     return output, {
         "seed_count": len(seed_tracks),
         "seed_failures": seed_failures,
