@@ -119,7 +119,7 @@ def search_tracks(
     q: str = Query(default="", max_length=200),
     limit: int = Query(default=25, ge=1, le=50),
     index: int = Query(default=0, ge=0, le=10000),
-    provider: str = Query(default="all", pattern="^(all|deezer|youtube)$"),
+    provider: str = Query(default="deezer", pattern="^(all|deezer|youtube)$"),
     db: Session = Depends(get_db),
 ):
     if not q.strip():
