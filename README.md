@@ -97,7 +97,8 @@ A guest can convert the same profile to a registered account with `POST /api/v1/
 - `POST /api/v1/auth/merge-anonymous` — transfer a second device's anonymous listening events into an existing signed-in account.
 - `POST /api/v1/events/batch` — idempotent batch ingestion of play, complete, skip, like, unlike, repeat, playlist_add and dislike events.
 - `GET /api/v1/me/taste-profile` — calculated artist and genre preference weights.
-- `GET /api/v1/recommendations/feed` — personalized feed with pagination.
+- `GET /api/v1/recommendations/feed?language=ru` — personalized feed with pagination and language-aware ranking (`ru`, `uk`, `en`).
+- `GET /api/v1/recommendations/discover?language=ru` — discovery feed using the same regional preference.
 - `GET /api/v1/recommendations/discover` — discovery feed that favours unfamiliar artists.
 - `GET /api/v1/tracks/{deezer_id}/radio` — similar-track radio for a seed track.
 
