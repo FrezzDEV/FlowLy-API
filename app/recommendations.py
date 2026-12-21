@@ -119,6 +119,7 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
     accepted = 0
     duplicates = 0
     missing_tracks = []
+    processed_event_ids = []
     for event in data.events:
         if event.event_type not in EVENT_TYPES:
             raise HTTPException(422, f"Unsupported event_type: {event.event_type}")
@@ -128,6 +129,7 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
             raise HTTPException(422, "event_id must be a UUID") from exc
         if db.scalar(select(UserEvent.id).where(UserEvent.event_key == event_uuid)):
             duplicates += 1
+            processed_event_ids.append(event_uuid)
             continue
         track = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == event.deezer_id))
         if track is None:
@@ -154,6 +156,7 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
             created_at=occurred_at,
         ))
         accepted += 1
+        processed_event_ids.append(event_uuid)
     db.commit()
     artists, genres, _ = _taste(user.id, db)
     profile = db.scalar(select(UserTasteProfile).where(UserTasteProfile.user_id == user.id))
@@ -164,7 +167,7 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
     profile.genre_weights_json = json.dumps(genres, ensure_ascii=False)
     profile.updated_at = datetime.utcnow()
     db.commit()
-    return {"accepted": accepted, "duplicates": duplicates, "unknown_tracks": missing_tracks}
+    return {"accepted": accepted, "duplicates": duplicates, "unknown_tracks": missing_tracks, "processed_event_ids": processed_event_ids}
 
 
 def _event_signal(event: UserEvent) -> float:
