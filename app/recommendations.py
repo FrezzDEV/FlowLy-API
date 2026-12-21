@@ -1,0 +1,353 @@
+import hashlib
+import json
+import re
+import secrets
+import uuid
+from collections import defaultdict
+from datetime import datetime, timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .auth import create_access_token, current_user, hash_password
+from .db import get_db
+from .models import AnonymousDevice, User, UserEvent, UserFilterSettings, UserTasteProfile
+from .music_models import CatalogTrack
+from .music_catalog import _cache_track, _get_deezer, _public_track, track_similar
+
+router = APIRouter(prefix="/api/v1", tags=["recommendations and identity"])
+
+EVENT_TYPES = {"play", "complete", "skip", "like", "unlike", "repeat", "playlist_add", "dislike"}
+EVENT_WEIGHTS = {
+    "play": 0.10, "complete": 1.20, "skip": -0.60, "like": 3.00,
+    "unlike": -1.50, "repeat": 0.70, "playlist_add": 1.50, "dislike": -3.00,
+}
+
+
+class AnonymousAuthIn(BaseModel):
+    device_id: str = Field(min_length=36, max_length=36)
+    device_secret: str = Field(min_length=32, max_length=256)
+
+
+class AnonymousAuthOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user_id: int
+    is_anonymous: bool = True
+
+
+class AnonymousUpgradeIn(BaseModel):
+    email: str = Field(min_length=5, max_length=320)
+    username: str = Field(min_length=2, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
+    password: str = Field(min_length=8, max_length=128)
+
+
+class EventIn(BaseModel):
+    event_id: str = Field(min_length=36, max_length=36)
+    deezer_id: int = Field(gt=0)
+    event_type: str
+    source: str | None = Field(default=None, max_length=32)
+    played_ms: int = Field(default=0, ge=0, le=86400000)
+    duration_ms: int = Field(default=0, ge=0, le=86400000)
+    occurred_at: datetime | None = None
+
+
+class EventBatchIn(BaseModel):
+    events: list[EventIn] = Field(min_length=1, max_length=100)
+
+
+def _device_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+@router.post("/auth/anonymous", response_model=AnonymousAuthOut)
+def anonymous_auth(data: AnonymousAuthIn, db: Session = Depends(get_db)):
+    try:
+        uuid.UUID(data.device_id)
+    except ValueError as exc:
+        raise HTTPException(422, "device_id must be a UUID") from exc
+    device = db.scalar(select(AnonymousDevice).where(AnonymousDevice.device_id == data.device_id))
+    secret_hash = _device_hash(data.device_secret)
+    if device is not None:
+        if not secrets.compare_digest(device.device_secret_hash, secret_hash):
+            raise HTTPException(401, "Invalid device credentials")
+        device.last_seen_at = datetime.utcnow()
+        db.commit()
+        user = db.get(User, device.user_id)
+        if user is None:
+            raise HTTPException(401, "Anonymous profile no longer exists")
+    else:
+        suffix = uuid.uuid4().hex
+        user = User(
+            email=f"guest-{suffix}@anonymous.flowly.invalid",
+            username=f"guest_{suffix[:16]}",
+            password_hash=hash_password(secrets.token_urlsafe(48)),
+        )
+        db.add(user)
+        db.flush()
+        db.add(AnonymousDevice(
+            device_id=data.device_id,
+            device_secret_hash=secret_hash,
+            user_id=user.id,
+        ))
+        db.add(UserFilterSettings(user_id=user.id))
+        db.commit()
+        db.refresh(user)
+    return AnonymousAuthOut(access_token=create_access_token(user.id), user_id=user.id)
+
+
+@router.post("/auth/upgrade", response_model=dict)
+def upgrade_anonymous(data: AnonymousUpgradeIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    device = db.scalar(select(AnonymousDevice).where(AnonymousDevice.user_id == user.id))
+    if device is None:
+        raise HTTPException(409, "This account is not an anonymous device profile")
+    if db.scalar(select(User).where(User.email == data.email, User.id != user.id)):
+        raise HTTPException(409, "Email already exists")
+    if db.scalar(select(User).where(User.username == data.username, User.id != user.id)):
+        raise HTTPException(409, "Username already exists")
+    user.email = data.email
+    user.username = data.username
+    user.password_hash = hash_password(data.password)
+    db.commit()
+    return {"ok": True, "user_id": user.id, "history_preserved": True}
+
+
+@router.post("/events/batch")
+def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    accepted = 0
+    duplicates = 0
+    missing_tracks = []
+    for event in data.events:
+        if event.event_type not in EVENT_TYPES:
+            raise HTTPException(422, f"Unsupported event_type: {event.event_type}")
+        try:
+            event_uuid = str(uuid.UUID(event.event_id))
+        except ValueError as exc:
+            raise HTTPException(422, "event_id must be a UUID") from exc
+        if db.scalar(select(UserEvent.id).where(UserEvent.event_key == event_uuid)):
+            duplicates += 1
+            continue
+        track = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == event.deezer_id))
+        if track is None:
+            missing_tracks.append(event.deezer_id)
+            continue
+        occurred_at = event.occurred_at or datetime.utcnow()
+        # Reject implausible client timestamps rather than poisoning time-decayed taste weights.
+        now = datetime.utcnow()
+        if occurred_at < now - timedelta(days=90) or occurred_at > now + timedelta(minutes=10):
+            occurred_at = now
+        db.add(UserEvent(
+            event_key=event_uuid,
+            user_id=user.id,
+            catalog_track_id=track.id,
+            event_type=event.event_type,
+            source=event.source,
+            played_ms=event.played_ms,
+            duration_ms=event.duration_ms,
+            created_at=occurred_at,
+        ))
+        accepted += 1
+    db.commit()
+    return {"accepted": accepted, "duplicates": duplicates, "unknown_tracks": missing_tracks}
+
+
+def _event_signal(event: UserEvent) -> float:
+    base = EVENT_WEIGHTS.get(event.event_type, 0.0)
+    if event.event_type in {"play", "complete", "skip"} and event.duration_ms > 0:
+        ratio = min(1.0, event.played_ms / event.duration_ms)
+        if event.event_type == "skip":
+            return -0.9 if ratio < 0.20 else -0.15
+        if event.event_type in {"play", "complete"}:
+            return base * (0.25 + ratio)
+    return base
+
+
+def _taste(user_id: int, db: Session) -> tuple[dict[str, float], dict[str, float], list[UserEvent]]:
+    events = db.scalars(
+        select(UserEvent).where(UserEvent.user_id == user_id)
+        .order_by(UserEvent.created_at.desc()).limit(500)
+    ).all()
+    tracks = {track.id: track for track in db.scalars(
+        select(CatalogTrack).where(CatalogTrack.id.in_({e.catalog_track_id for e in events}))
+    ).all()} if events else {}
+    artists: dict[str, float] = defaultdict(float)
+    genres: dict[str, float] = defaultdict(float)
+    now = datetime.utcnow()
+    for event in events:
+        track = tracks.get(event.catalog_track_id)
+        if track is None:
+            continue
+        age_days = max(0.0, (now - event.created_at).total_seconds() / 86400)
+        decay = 0.5 ** (age_days / 30.0)
+        signal = _event_signal(event) * decay
+        artists[track.artist.casefold()] += signal
+        try:
+            metadata = json.loads(track.metadata_json or "{}")
+            album = metadata.get("album") or {}
+            genre = album.get("genre") or metadata.get("genre")
+            if isinstance(genre, dict):
+                genre = genre.get("name")
+            if genre:
+                genres[str(genre).casefold()] += signal
+        except (TypeError, ValueError):
+            pass
+    return dict(artists), dict(genres), events
+
+
+@router.get("/me/taste-profile")
+def taste_profile(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    artists, genres, events = _taste(user.id, db)
+    return {
+        "user_id": user.id,
+        "events_count": len(events),
+        "top_artists": [{"name": name, "weight": round(weight, 4)} for name, weight in sorted(artists.items(), key=lambda x: x[1], reverse=True)[:20] if weight > 0],
+        "top_genres": [{"name": name, "weight": round(weight, 4)} for name, weight in sorted(genres.items(), key=lambda x: x[1], reverse=True)[:20] if weight > 0],
+        "updated_at": datetime.utcnow().isoformat(),
+    }
+
+
+def _passes_filters(track: dict, filters: UserFilterSettings, seen_isrc: set[str]) -> bool:
+    title = str(track.get("title") or "").casefold()
+    album = track.get("album") if isinstance(track.get("album"), dict) else {}
+    artist = track.get("artist") if isinstance(track.get("artist"), dict) else {}
+    metadata = f"{title} {str(album.get('title') or '').casefold()} {str(artist.get('name') or '').casefold()}"
+    if filters.hide_remixes and re.search(r"\b(remix|remixed|rework|bootleg)\b", metadata): return False
+    if filters.hide_covers and re.search(r"\b(cover|tribute)\b", metadata): return False
+    if filters.hide_parodies and re.search(r"\b(parody|parod(y|ies))\b", metadata): return False
+    if filters.hide_ai and re.search(r"\b(ai generated|made with ai|suno|udio)\b", metadata): return False
+    isrc = str(track.get("isrc") or "").strip().upper()
+    if filters.hide_duplicates and isrc and isrc in seen_isrc: return False
+    if isrc: seen_isrc.add(isrc)
+    return True
+
+
+def _get_user_filters(user_id: int, db: Session) -> UserFilterSettings:
+    filters = db.scalar(select(UserFilterSettings).where(UserFilterSettings.user_id == user_id))
+    if filters is None:
+        filters = UserFilterSettings(user_id=user_id)
+        db.add(filters)
+        db.commit()
+        db.refresh(filters)
+    return filters
+
+
+def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], dict]:
+    artists, genres, events = _taste(user.id, db)
+    seeds = []
+    for event in events:
+        if event.event_type in {"like", "complete", "repeat", "playlist_add", "play"}:
+            if event.catalog_track_id not in seeds:
+                seeds.append(event.catalog_track_id)
+        if len(seeds) >= 5:
+            break
+    seed_tracks = db.scalars(select(CatalogTrack).where(CatalogTrack.id.in_(seeds))).all() if seeds else []
+    candidates: dict[int, dict] = {}
+    seed_failures = 0
+    for seed in seed_tracks:
+        try:
+            result = track_similar(seed.deezer_id, min(30, limit * 2), db)
+            for item in result.get("data", []):
+                if isinstance(item, dict) and isinstance(item.get("id"), int):
+                    candidates[item["id"]] = item
+        except Exception:
+            seed_failures += 1
+    # Cold-start and provider-outage fallback: public Deezer chart, with no user-specific tracking.
+    if len(candidates) < limit:
+        try:
+            chart = _get_deezer("/chart/0/tracks", {"limit": min(100, max(40, limit * 3))})
+            for raw in chart.get("data", []):
+                if isinstance(raw, dict) and isinstance(raw.get("id"), int):
+                    candidates[raw["id"]] = raw
+        except Exception:
+            pass
+    recent_ids = {e.catalog_track_id for e in events[:40]}
+    recent_deezer_ids = {
+        row.deezer_id for row in db.scalars(select(CatalogTrack).where(CatalogTrack.id.in_(recent_ids))).all()
+    } if recent_ids else set()
+    liked_deezer_ids = {
+        row.deezer_id for row in db.scalars(
+            select(CatalogTrack).join(UserEvent, UserEvent.catalog_track_id == CatalogTrack.id)
+            .where(UserEvent.user_id == user.id, UserEvent.event_type == "like")
+        ).all()
+    }
+    filters = _get_user_filters(user.id, db)
+    seen_isrc: set[str] = set()
+    ranked = []
+    for item in candidates.values():
+        deezer_id = item.get("id")
+        if deezer_id in recent_deezer_ids and deezer_id not in liked_deezer_ids:
+            continue
+        if not _passes_filters(item, filters, seen_isrc):
+            continue
+        artist = str((item.get("artist") or {}).get("name") or "").casefold()
+        artist_score = max(0.0, artists.get(artist, 0.0))
+        popularity = float(item.get("rank") or 0)
+        popularity_score = min(1.0, popularity / 1000000.0)
+        seed_score = 1.0 if seed_tracks else 0.0
+        score = min(1.0, artist_score / 5.0) * 0.40 + seed_score * 0.40 + popularity_score * 0.10 + 0.10
+        ranked.append((score, item))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    # Artist diversity: no more than two consecutive tracks by the same artist.
+    output = []
+    remaining = [item for _, item in ranked]
+    while remaining and len(output) < max(limit * 4, limit):
+        chosen_index = next((i for i, item in enumerate(remaining)
+                             if len(output) < 2 or str((item.get("artist") or {}).get("name") or "").casefold()
+                             != str((output[-1].get("artist") or {}).get("name") or "").casefold()), 0)
+        output.append(remaining.pop(chosen_index))
+    return output, {"seed_count": len(seed_tracks), "seed_failures": seed_failures, "candidate_count": len(candidates), "personalized": bool(events)}
+
+
+@router.get("/recommendations/feed")
+def recommendation_feed(
+    limit: int = Query(default=30, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1000),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    pool, diagnostics = _candidate_pool(user, db, limit + offset)
+    page = pool[offset:offset + limit]
+    return {"data": page, "limit": limit, "offset": offset, "has_more": offset + limit < len(pool), "personalized": diagnostics["personalized"]}
+
+
+@router.get("/recommendations/discover")
+def recommendation_discover(
+    limit: int = Query(default=30, ge=1, le=100),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    pool, diagnostics = _candidate_pool(user, db, limit * 2)
+    # Discover intentionally favours less familiar artists while retaining taste relevance.
+    artists, _, events = _taste(user.id, db)
+    fresh = [item for item in pool if str((item.get("artist") or {}).get("name") or "").casefold() not in artists]
+    return {"data": (fresh or pool)[:limit], "personalized": bool(events), "mode": "discovery"}
+
+
+@router.get("/tracks/{deezer_id}/radio")
+def track_radio(
+    deezer_id: int,
+    limit: int = Query(default=30, ge=1, le=100),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    seed = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id))
+    if seed is None:
+        raise HTTPException(404, "Seed track is not cached; request its track details first")
+    try:
+        result = track_similar(deezer_id, limit, db)
+        data = result.get("data", [])
+    except Exception:
+        data = []
+    if not data:
+        try:
+            raw = _get_deezer(f"/track/{deezer_id}/radio", {"limit": limit})
+            data = [_public_track(_cache_track(item, db)) for item in raw.get("data", []) if isinstance(item, dict)]
+        except Exception:
+            data = []
+    artists, _, _ = _taste(user.id, db)
+    source_artist = seed.artist.casefold()
+    data = [item for item in data if str((item.get("artist") or {}).get("name") or "").casefold() != source_artist]
+    data.sort(key=lambda item: artists.get(str((item.get("artist") or {}).get("name") or "").casefold(), 0), reverse=True)
+    return {"seed_deezer_id": deezer_id, "data": data[:limit]}
