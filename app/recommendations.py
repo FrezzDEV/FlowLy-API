@@ -226,9 +226,9 @@ def _passes_filters(track: dict, filters: UserFilterSettings, seen_isrc: set[str
     if filters.hide_covers and re.search(r"\b(cover|tribute)\b", metadata): return False
     if filters.hide_parodies and re.search(r"\b(parody|parod(y|ies))\b", metadata): return False
     if filters.hide_ai and re.search(r"\b(ai generated|made with ai|suno|udio)\b", metadata): return False
-    if not filters.allow_live and re.search(r"\\b(live|concert)\\b", metadata): return False
-    if not filters.allow_acoustic and re.search(r"\\b(acoustic|unplugged)\\b", metadata): return False
-    if not filters.allow_clean and re.search(r"\\b(clean version|radio edit)\\b", metadata): return False
+    if not filters.allow_live and re.search(r"\b(live|concert )\b", metadata): return False
+    if not filters.allow_acoustic and re.search(r"\b(acoustic|unplugged )\b", metadata): return False
+    if not filters.allow_clean and re.search(r"\b(clean version|radio edit )\b", metadata): return False
     raw = track.get("metadata") if isinstance(track.get("metadata"), dict) else {}
     if filters.hide_ai and raw.get("is_ai_generated") is True: return False
     version = str(raw.get("version_type") or "").casefold()
