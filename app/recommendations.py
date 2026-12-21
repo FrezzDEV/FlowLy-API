@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from .auth import create_access_token, current_user, hash_password
 from .db import get_db
 from .models import AnonymousDevice, User, UserEvent, UserFilterSettings, UserTasteProfile
-from .music_models import CatalogTrack
+from .music_models import CatalogTrack, RecommendationCache
 from .music_catalog import _cache_track, _get_deezer, _get_track, _public_track, track_similar
 
 router = APIRouter(prefix="/api/v1", tags=["recommendations and identity"])
@@ -189,6 +189,11 @@ def _taste(user_id: int, db: Session) -> tuple[dict[str, float], dict[str, float
     tracks = {track.id: track for track in db.scalars(
         select(CatalogTrack).where(CatalogTrack.id.in_({e.catalog_track_id for e in events}))
     ).all()} if events else {}
+    tag_caches = {cache.track_id: cache for cache in db.scalars(
+        select(RecommendationCache).where(
+            RecommendationCache.track_id.in_({e.catalog_track_id for e in events})
+        )
+    ).all()} if events else {}
     artists: dict[str, float] = defaultdict(float)
     genres: dict[str, float] = defaultdict(float)
     now = datetime.utcnow()
@@ -208,6 +213,13 @@ def _taste(user_id: int, db: Session) -> tuple[dict[str, float], dict[str, float
                 genre = genre.get("name")
             if genre:
                 genres[str(genre).casefold()] += signal
+            cache = tag_caches.get(track.id)
+            if cache is not None:
+                for tag in json.loads(cache.tags_json or "[]"):
+                    if isinstance(tag, dict) and tag.get("name"):
+                        tag_name = str(tag["name"]).casefold()
+                        tag_count = max(1, min(100, int(tag.get("count") or 1)))
+                        genres[tag_name] += signal * (0.5 + tag_count / 200.0)
         except (TypeError, ValueError):
             pass
     return dict(artists), dict(genres), events
@@ -288,6 +300,17 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
                     candidates[raw["id"]] = raw
         except Exception:
             pass
+    # Re-read the taste profile after Last.fm lookups have populated tag caches.
+    artists, genres, events = _taste(user.id, db)
+    profile = db.scalar(select(UserTasteProfile).where(UserTasteProfile.user_id == user.id))
+    if profile is None:
+        profile = UserTasteProfile(user_id=user.id)
+        db.add(profile)
+    profile.artist_weights_json = json.dumps(artists, ensure_ascii=False)
+    profile.genre_weights_json = json.dumps(genres, ensure_ascii=False)
+    profile.updated_at = datetime.utcnow()
+    db.commit()
+
     recent_ids = {e.catalog_track_id for e in events[:40]}
     recent_deezer_ids = {
         row.deezer_id for row in db.scalars(select(CatalogTrack).where(CatalogTrack.id.in_(recent_ids))).all()
