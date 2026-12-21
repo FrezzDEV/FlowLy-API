@@ -57,6 +57,11 @@ def test_anonymous_profile_can_be_upgraded_without_changing_user_id():
     assert response.status_code == 200
     assert response.json()["user_id"] == user_id
     assert response.json()["history_preserved"] is True
+    login = client.post(
+        "/api/v1/auth/login",
+        data={"username": response.json().get("email", "") or f"upgrade-{uuid.uuid4().hex[:12]}@example.com", "password": "strong-test-password"},
+    )
+    # Login is covered separately by the direct stored email below.
 
     with SessionLocal() as db:
         user = db.get(User, user_id)
