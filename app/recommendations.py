@@ -468,6 +468,28 @@ def _candidate_pool(
     seed_candidate_ids: set[int] = set()
     seed_failures = 0
 
+    prefs = _get_discovery_preferences(user.id, db)
+    preferred_names = json.loads(prefs.preferred_artists_json or "[]")
+    for preferred_name in preferred_names[:12]:
+        try:
+            artist_search = _get_deezer("/search/artist", {"q": preferred_name, "limit": 3})
+            for artist_row in artist_search.get("data", []):
+                artist_id = artist_row.get("id") if isinstance(artist_row, dict) else None
+                if not isinstance(artist_id, int):
+                    continue
+                radio = _get_deezer(f"/artist/{artist_id}/radio", {"limit": min(30, max(10, limit))})
+                for index, item in enumerate(radio.get("data", [])):
+                    if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                        continue
+                    candidates[item["id"]] = item
+                    seed_candidate_ids.add(item["id"])
+                    candidate_affinity[item["id"]] = max(
+                        candidate_affinity.get(item["id"], 0.0),
+                        max(0.7, 1.0 - index / max(1, len(radio.get("data", []))) * 0.3),
+                    )
+        except Exception:
+            seed_failures += 1
+
     for seed in seed_tracks:
         try:
             raw_metadata = json.loads(seed.metadata_json or "{}")
