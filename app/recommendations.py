@@ -110,6 +110,9 @@ def upgrade_anonymous(data: AnonymousUpgradeIn, user: User = Depends(current_use
     user.email = data.email
     user.username = data.username
     user.password_hash = hash_password(data.password)
+    # The device identity has been claimed by a registered account. Remove
+    # the guest-only credential so it cannot later re-authenticate as a guest.
+    db.delete(device)
     db.commit()
     return {"ok": True, "user_id": user.id, "history_preserved": True}
 
