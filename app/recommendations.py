@@ -15,7 +15,7 @@ from .auth import create_access_token, current_user, hash_password
 from .db import get_db
 from .models import AnonymousDevice, User, UserEvent, UserFilterSettings, UserTasteProfile
 from .music_models import CatalogTrack
-from .music_catalog import _cache_track, _get_deezer, _public_track, track_similar
+from .music_catalog import _cache_track, _get_deezer, _get_track, _public_track, track_similar
 
 router = APIRouter(prefix="/api/v1", tags=["recommendations and identity"])
 
@@ -131,8 +131,11 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
             continue
         track = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == event.deezer_id))
         if track is None:
-            missing_tracks.append(event.deezer_id)
-            continue
+            try:
+                track = _get_track(event.deezer_id, db)
+            except HTTPException:
+                missing_tracks.append(event.deezer_id)
+                continue
         occurred_at = event.occurred_at or datetime.utcnow()
         # Reject implausible client timestamps rather than poisoning time-decayed taste weights.
         now = datetime.utcnow()
