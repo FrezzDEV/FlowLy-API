@@ -337,7 +337,7 @@ _RUSSIAN_TAG_MARKERS = (
 
 
 def _has_cyrillic(value: object) -> bool:
-    return bool(re.search(r"[\\u0400-\\u04FF]", str(value or "")))
+    return bool(re.search(r"[А-Яа-яЁёІіЇїЄєҐґ]", str(value or "")))
 
 
 def _is_russian_tag(name: object) -> bool:
@@ -388,12 +388,10 @@ def _candidate_pool(
     candidates: dict[int, dict] = {}
     candidate_affinity: dict[int, float] = {}
     regional_candidate_ids: set[int] = set()
+    seed_candidate_ids: set[int] = set()
     seed_failures = 0
 
     for seed in seed_tracks:
-        seed_is_russian = language == "ru" or _has_cyrillic(
-            f"{seed.title} {seed.artist} {seed.album}"
-        )
         try:
             raw_metadata = json.loads(seed.metadata_json or "{}")
         except (TypeError, ValueError):
@@ -415,6 +413,7 @@ def _candidate_pool(
                     if not isinstance(item, dict) or not isinstance(item.get("id"), int):
                         continue
                     candidates[item["id"]] = item
+                    seed_candidate_ids.add(item["id"])
                     affinity = max(0.65, 1.0 - index / max(1, len(radio_items)) * 0.35)
                     candidate_affinity[item["id"]] = max(
                         candidate_affinity.get(item["id"], 0.0), affinity
@@ -434,6 +433,7 @@ def _candidate_pool(
                 if not isinstance(item, dict) or not isinstance(item.get("id"), int):
                     continue
                 candidates[item["id"]] = item
+                seed_candidate_ids.add(item["id"])
                 affinity = 1.0 - (index / max(1, len(similar_items)))
                 candidate_affinity[item["id"]] = max(
                     candidate_affinity.get(item["id"], 0.0), affinity
@@ -551,7 +551,7 @@ def _candidate_pool(
         )
         output.append(remaining.pop(chosen_index))
 
-    personalized = bool(events) and bool(seed_tracks) and bool(candidates)
+    personalized = bool(events) and bool(seed_tracks) and bool(seed_candidate_ids)
     return output, {
         "seed_count": len(seed_tracks),
         "seed_failures": seed_failures,
