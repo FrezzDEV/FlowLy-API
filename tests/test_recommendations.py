@@ -1,5 +1,7 @@
 import uuid
+from datetime import datetime
 
+import app.recommendations as recommendation_module
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -110,3 +112,60 @@ def test_event_signal_uses_completion_ratio_and_skip_penalty():
     short_skip = UserEvent(event_type="skip", played_ms=5000, duration_ms=180000)
     assert _event_signal(complete) > 0
     assert _event_signal(short_skip) < 0
+
+
+def test_two_anonymous_users_receive_different_seed_based_recommendations(monkeypatch):
+    first_auth = client.post("/api/v1/auth/anonymous", json=_device_credentials()).json()
+    second_auth = client.post("/api/v1/auth/anonymous", json=_device_credentials()).json()
+    first_id = first_auth["user_id"]
+    second_id = second_auth["user_id"]
+    suffix = int(uuid.uuid4().hex[:7], 16)
+    seed_a_id, seed_b_id = 1200000000 + suffix, 1300000000 + suffix
+    candidate_a_id, candidate_b_id = 1400000000 + suffix, 1500000000 + suffix
+
+    def candidate(deezer_id, title, artist, isrc):
+        return {
+            "id": deezer_id,
+            "title": title,
+            "isrc": isrc,
+            "rank": 500000,
+            "artist": {"name": artist},
+            "album": {"title": f"{artist} album", "cover_xl": ""},
+        }
+
+    candidate_a = candidate(candidate_a_id, "Candidate A", "Artist A", f"ISRC-A-{suffix}")
+    candidate_b = candidate(candidate_b_id, "Candidate B", "Artist B", f"ISRC-B-{suffix}")
+
+    with SessionLocal() as db:
+        seed_a = CatalogTrack(deezer_id=seed_a_id, title="Seed A", artist="Seed Artist A", album="A", duration_sec=180, metadata_json="{}")
+        seed_b = CatalogTrack(deezer_id=seed_b_id, title="Seed B", artist="Seed Artist B", album="B", duration_sec=180, metadata_json="{}")
+        db.add_all([seed_a, seed_b])
+        db.flush()
+        db.add_all([
+            UserEvent(event_key=str(uuid.uuid4()), user_id=first_id, catalog_track_id=seed_a.id, event_type="like", created_at=datetime.utcnow()),
+            UserEvent(event_key=str(uuid.uuid4()), user_id=second_id, catalog_track_id=seed_b.id, event_type="like", created_at=datetime.utcnow()),
+        ])
+        db.commit()
+
+    def fake_similar(deezer_id, limit, db):
+        return {"data": [candidate_a] if deezer_id == seed_a_id else [candidate_b], "tags": []}
+
+    monkeypatch.setattr(recommendation_module, "track_similar", fake_similar)
+    monkeypatch.setattr(recommendation_module, "_get_deezer", lambda *args, **kwargs: {"data": []})
+
+    first_feed = client.get(
+        "/api/v1/recommendations/feed",
+        headers={"Authorization": f"Bearer {first_auth['access_token']}"},
+    )
+    second_feed = client.get(
+        "/api/v1/recommendations/feed",
+        headers={"Authorization": f"Bearer {second_auth['access_token']}"},
+    )
+    assert first_feed.status_code == 200
+    assert second_feed.status_code == 200
+    first_ids = {item["id"] for item in first_feed.json()["data"]}
+    second_ids = {item["id"] for item in second_feed.json()["data"]}
+    assert candidate_a_id in first_ids
+    assert candidate_b_id not in first_ids
+    assert candidate_b_id in second_ids
+    assert candidate_a_id not in second_ids
