@@ -298,7 +298,7 @@ def _candidate_pool(user: User, db: Session, limit: int) -> tuple[list[dict], di
         except Exception:
             seed_failures += 1
     # Cold-start and provider-outage fallback: public Deezer chart, with no user-specific tracking.
-    if len(candidates) < min(limit, 5):
+    if len(candidates) < min(limit, 12):
         try:
             chart = _get_deezer("/chart/0/tracks", {"limit": min(100, max(40, limit * 3))})
             for raw in chart.get("data", []):
