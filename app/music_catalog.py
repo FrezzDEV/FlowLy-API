@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import settings
@@ -82,7 +83,7 @@ def _serialize_stream_lookups(handler):
     return wrapped
 
 
-def _cache_track(raw: dict, db: Session) -> CatalogTrack:
+def _cache_track(raw: dict, db: Session, *, commit: bool = True) -> CatalogTrack:
     artist = raw.get("artist") if isinstance(raw.get("artist"), dict) else {}
     album = raw.get("album") if isinstance(raw.get("album"), dict) else {}
     deezer_id = raw.get("id")
@@ -102,19 +103,57 @@ def _cache_track(raw: dict, db: Session) -> CatalogTrack:
     if not values["title"] or not values["artist"]:
         raise HTTPException(502, "Deezer returned incomplete track metadata")
     if item is None:
-        item = CatalogTrack(deezer_id=deezer_id, **values)
-        db.add(item)
+        try:
+            with db.begin_nested():
+                item = CatalogTrack(deezer_id=deezer_id, **values)
+                db.add(item)
+                db.flush()
+        except IntegrityError:
+            # A parallel search/feed request may have inserted this Deezer ID.
+            item = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id))
+            if item is None:
+                raise
+            for key, value in values.items():
+                setattr(item, key, value)
     else:
         for key, value in values.items():
             setattr(item, key, value)
-    db.commit()
-    db.refresh(item)
+
+    # Flush assigns the catalog ID without committing the caller's transaction.
+    db.flush()
     known = {row.label for row in db.scalars(select(TrackLabel).where(TrackLabel.catalog_track_id == item.id)).all()}
     for label in _title_labels(item.title):
         if label not in known:
             db.add(TrackLabel(catalog_track_id=item.id, label=label, source="title_rule", confidence=0.95))
-    db.commit()
+    if commit:
+        db.commit()
+        db.refresh(item)
     return item
+
+
+def _cache_tracks(raw_tracks: list[dict], db: Session) -> list[CatalogTrack]:
+    """Persist a page of provider candidates in one transaction.
+
+    Recommendation results must already exist in the catalog before the client
+    asks /stream; otherwise every next-track request depends on a fresh Deezer
+    metadata lookup and can fail during a provider outage.
+    """
+    unique: dict[int, dict] = {}
+    for raw in raw_tracks:
+        deezer_id = raw.get("id") if isinstance(raw, dict) else None
+        if (
+            isinstance(deezer_id, int)
+            and str(raw.get("title") or "").strip()
+            and isinstance(raw.get("artist"), dict)
+            and str(raw["artist"].get("name") or "").strip()
+        ):
+            unique[deezer_id] = raw
+    items = [_cache_track(raw, db, commit=False) for raw in unique.values()]
+    if items:
+        db.commit()
+        for item in items:
+            db.refresh(item)
+    return items
 
 
 def _public_track(item: CatalogTrack) -> dict:

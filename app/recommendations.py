@@ -9,13 +9,14 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .auth import create_access_token, current_user, hash_password
 from .db import get_db
 from .models import AnonymousDevice, User, UserEvent, UserFilterSettings, UserTasteProfile, UserDiscoveryPreferences
 from .music_models import CatalogTrack, RecommendationCache, TrackAiReport
-from .music_catalog import _cache_track, _get_deezer, _get_track, _public_track, track_similar
+from .music_catalog import _cache_track, _cache_tracks, _get_deezer, _get_track, _public_track, track_similar
 
 router = APIRouter(prefix="/api/v1", tags=["recommendations and identity"])
 
@@ -44,14 +45,35 @@ class AiReportIn(BaseModel):
     details: str | None = Field(default=None, max_length=1000)
 
 
-def _get_discovery_preferences(user_id: int, db: Session) -> UserDiscoveryPreferences:
-    prefs = db.scalar(select(UserDiscoveryPreferences).where(UserDiscoveryPreferences.user_id == user_id))
-    if prefs is None:
-        prefs = UserDiscoveryPreferences(user_id=user_id)
-        db.add(prefs)
+def _get_or_create_user_row(model, user_id: int, db: Session):
+    """Race-safe get-or-create for one-row-per-user settings/profile tables.
+
+    A nested transaction confines a concurrent unique-key violation to a
+    savepoint, so the request's outer SQLAlchemy session remains usable.
+    """
+    row = db.scalar(select(model).where(model.user_id == user_id))
+    if row is not None:
+        return row
+
+    try:
+        with db.begin_nested():
+            row = model(user_id=user_id)
+            db.add(row)
+            db.flush()
+        # Persist default rows even on read-only GET endpoints.
         db.commit()
-        db.refresh(prefs)
-    return prefs
+        db.refresh(row)
+        return row
+    except IntegrityError:
+        # Another request created the row between SELECT and INSERT.
+        row = db.scalar(select(model).where(model.user_id == user_id))
+        if row is None:
+            raise
+        return row
+
+
+def _get_discovery_preferences(user_id: int, db: Session) -> UserDiscoveryPreferences:
+    return _get_or_create_user_row(UserDiscoveryPreferences, user_id, db)
 
 
 @router.get("/me/discovery-preferences")
@@ -229,10 +251,7 @@ def merge_anonymous_profile(
     db.commit()
 
     artists, genres, _ = _taste(user.id, db)
-    profile = db.scalar(select(UserTasteProfile).where(UserTasteProfile.user_id == user.id))
-    if profile is None:
-        profile = UserTasteProfile(user_id=user.id)
-        db.add(profile)
+    profile = _get_or_create_user_row(UserTasteProfile, user.id, db)
     profile.artist_weights_json = json.dumps(artists, ensure_ascii=False)
     profile.genre_weights_json = json.dumps(genres, ensure_ascii=False)
     profile.updated_at = datetime.utcnow()
@@ -287,10 +306,7 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
         processed_event_ids.append(event_uuid)
     db.commit()
     artists, genres, _ = _taste(user.id, db)
-    profile = db.scalar(select(UserTasteProfile).where(UserTasteProfile.user_id == user.id))
-    if profile is None:
-        profile = UserTasteProfile(user_id=user.id)
-        db.add(profile)
+    profile = _get_or_create_user_row(UserTasteProfile, user.id, db)
     profile.artist_weights_json = json.dumps(artists, ensure_ascii=False)
     profile.genre_weights_json = json.dumps(genres, ensure_ascii=False)
     profile.updated_at = datetime.utcnow()
@@ -394,12 +410,7 @@ def _passes_filters(track: dict, filters: UserFilterSettings, seen_isrc: set[str
 
 
 def _get_user_filters(user_id: int, db: Session) -> UserFilterSettings:
-    filters = db.scalar(select(UserFilterSettings).where(UserFilterSettings.user_id == user_id))
-    if filters is None:
-        filters = UserFilterSettings(user_id=user_id)
-        db.add(filters)
-        db.commit()
-        db.refresh(filters)
+    filters = _get_or_create_user_row(UserFilterSettings, user_id, db)
     prefs = _get_discovery_preferences(user_id, db)
     filters.excluded_tags = set(json.loads(prefs.excluded_tags_json or "[]"))
     filters.preferred_artists = {name.casefold() for name in json.loads(prefs.preferred_artists_json or "[]")}
@@ -559,10 +570,7 @@ def _candidate_pool(
             pass
 
     artists, genres, events = _taste(user.id, db)
-    profile = db.scalar(select(UserTasteProfile).where(UserTasteProfile.user_id == user.id))
-    if profile is None:
-        profile = UserTasteProfile(user_id=user.id)
-        db.add(profile)
+    profile = _get_or_create_user_row(UserTasteProfile, user.id, db)
     profile.artist_weights_json = json.dumps(artists, ensure_ascii=False)
     profile.genre_weights_json = json.dumps(genres, ensure_ascii=False)
     profile.updated_at = datetime.utcnow()
@@ -671,7 +679,8 @@ def recommendation_feed(
 ):
     pool, diagnostics = _candidate_pool(user, db, limit + offset, language=language)
     page = pool[offset:offset + limit]
-    return {"data": page, "limit": limit, "offset": offset, "has_more": offset + limit < len(pool), "personalized": diagnostics["personalized"]}
+    cached_page = _cache_tracks(page, db)
+    return {"data": [_public_track(item) for item in cached_page], "limit": limit, "offset": offset, "has_more": offset + limit < len(pool), "personalized": diagnostics["personalized"]}
 
 
 @router.get("/recommendations/discover")
@@ -685,7 +694,9 @@ def recommendation_discover(
     # Discover intentionally favours less familiar artists while retaining taste relevance.
     artists, _, events = _taste(user.id, db)
     fresh = [item for item in pool if str((item.get("artist") or {}).get("name") or "").casefold() not in artists]
-    return {"data": (fresh or pool)[:limit], "personalized": diagnostics["personalized"], "mode": "discovery"}
+    selected = (fresh or pool)[:limit]
+    cached_page = _cache_tracks(selected, db)
+    return {"data": [_public_track(item) for item in cached_page], "personalized": diagnostics["personalized"], "mode": "discovery"}
 
 
 @router.get("/tracks/{deezer_id}/radio")
@@ -809,6 +820,7 @@ def track_radio(
         ranked.append((score, item))
 
     ranked.sort(key=lambda pair: pair[0], reverse=True)
-    data = [item for _, item in ranked]
-    return {"seed_deezer_id": deezer_id, "data": data[:limit]}
+    data = [item for _, item in ranked[:limit]]
+    cached_page = _cache_tracks(data, db)
+    return {"seed_deezer_id": deezer_id, "data": [_public_track(item) for item in cached_page]}
 
