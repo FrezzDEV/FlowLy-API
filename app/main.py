@@ -105,6 +105,8 @@ def _get_filters(user_id: int, db: Session) -> UserFilterSettings:
             filters = UserFilterSettings(user_id=user_id)
             db.add(filters)
             db.flush()
+        db.commit()
+        db.refresh(filters)
         return filters
     except IntegrityError:
         # Another request created this user's settings after our initial SELECT.
