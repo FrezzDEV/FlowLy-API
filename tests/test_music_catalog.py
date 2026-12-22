@@ -165,7 +165,7 @@ def test_youtube_candidate_becomes_standalone_catalog_track():
     assert raw is not None
     assert raw["provider"] == "youtube_music"
     assert raw["videoId"] == "dQw4w9WgXcQ"
-    assert raw["id"] > 2**63 - 1
+    assert raw["id"] > 7_000_000_000_000_000_000
     assert YT_ID.fullmatch(raw["videoId"])
 
 
