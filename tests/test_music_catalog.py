@@ -148,3 +148,51 @@ def test_deezer_forbidden_is_reported_as_upstream_unavailable(monkeypatch):
     except HTTPException as exc:
         assert exc.status_code == 503
         assert "HTTP 403" in exc.detail
+
+
+
+def test_youtube_candidate_becomes_standalone_catalog_track():
+    from app.music_catalog import _youtube_candidate_to_raw, YT_ID
+
+    raw = _youtube_candidate_to_raw({
+        "videoId": "dQw4w9WgXcQ",
+        "title": "Never Gonna Give You Up",
+        "artists": [{"name": "Rick Astley"}],
+        "album": {"name": "Whenever You Need Somebody"},
+        "duration": "3:33",
+        "thumbnails": [{"url": "https://example.com/cover.jpg"}],
+    })
+    assert raw is not None
+    assert raw["provider"] == "youtube_music"
+    assert raw["videoId"] == "dQw4w9WgXcQ"
+    assert raw["id"] > 7_000_000_000_000_000_000
+    assert YT_ID.fullmatch(raw["videoId"])
+
+
+def test_default_search_falls_back_to_youtube_without_deezer(monkeypatch):
+    from fastapi import HTTPException
+    from app import music_catalog
+
+    monkeypatch.setattr(
+        music_catalog, "_get_deezer",
+        lambda *args, **kwargs: (_ for _ in ()).throw(HTTPException(503, "Deezer blocked")),
+    )
+    monkeypatch.setattr(music_catalog, "_youtube_search", lambda query, limit: [{
+        "id": 8_123_456_789_012_345_678,
+        "title": "Fallback Track",
+        "title_short": "Fallback Track",
+        "isrc": None,
+        "duration": 180,
+        "link": "",
+        "preview": "",
+        "provider": "youtube_music",
+        "videoId": "dQw4w9WgXcQ",
+        "artist": {"id": None, "name": "Fallback Artist", "picture_xl": "", "picture_big": ""},
+        "album": {"id": None, "title": "Fallback Album", "cover_xl": "", "cover_big": ""},
+    }])
+    response = client.get("/api/v1/search?q=fallback-regression")
+    assert response.status_code == 200
+    payload = response.json()["data"]
+    assert payload
+    assert payload[0]["title"] == "Fallback Track"
+    assert payload[0]["search_source"] == "youtube_music"
