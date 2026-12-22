@@ -471,3 +471,42 @@ def test_discovery_preferences_are_created_once_and_can_be_updated():
     assert updated.status_code == 200
     assert updated.json()["preferred_artists"] == ["MORGENSHTERN"]
     assert updated.json()["excluded_tags"] == ["remix"]
+
+
+def test_track_radio_falls_back_to_same_artist_when_no_other_candidates_exist(monkeypatch):
+    auth = client.post("/api/v1/auth/anonymous", json=_device_credentials()).json()
+    suffix = int(uuid.uuid4().hex[:7], 16)
+    seed_id = 3100000000 + suffix
+    same_artist_id = 3200000000 + suffix
+
+    same_artist = {
+        "id": same_artist_id,
+        "title": "Another Seed Artist Track",
+        "artist": {"name": "Seed Artist"},
+        "album": {"title": "Seed Artist Album"},
+    }
+    with SessionLocal() as db:
+        db.add(CatalogTrack(
+            deezer_id=seed_id,
+            title="Seed Track",
+            artist="Seed Artist",
+            album="Seed Album",
+            duration_sec=180,
+            metadata_json="{}",
+        ))
+        db.commit()
+
+    monkeypatch.setattr(
+        recommendation_module,
+        "track_similar",
+        lambda deezer_id, limit, db: {"data": [same_artist], "tags": []},
+    )
+    monkeypatch.setattr(recommendation_module, "_get_deezer", lambda *args, **kwargs: {"data": []})
+
+    response = client.get(
+        f"/api/v1/tracks/{seed_id}/radio?language=ru&limit=10",
+        headers={"Authorization": f"Bearer {auth['access_token']}"},
+    )
+    assert response.status_code == 200
+    ids = [item["id"] for item in response.json()["data"]]
+    assert same_artist_id in ids
