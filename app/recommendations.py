@@ -819,6 +819,31 @@ def track_radio(
             score = taste_score * 0.55 + similarity_score * 0.45
         ranked.append((score, item))
 
+    # Prefer different artists, but do not leave autoplay with an empty or
+    # one-track queue when provider radio only returns tracks by the seed artist.
+    # Fill the remaining slots with valid same-artist tracks as a last resort.
+    if len(ranked) < min(5, limit):
+        ranked_ids = {
+            int(item.get("id", 0))
+            for _, item in ranked
+            if isinstance(item, dict)
+        }
+        fallback_seen_isrc = set(seen_isrc)
+        for candidate_id, item in candidates.items():
+            artist_name = str((item.get("artist") or {}).get("name") or "")
+            if (
+                candidate_id == seed.deezer_id
+                or candidate_id in ranked_ids
+                or candidate_id in recent_deezer_ids
+                or not artist_name
+                or not _passes_filters(item, filters, fallback_seen_isrc)
+            ):
+                continue
+            ranked.append((affinities.get(candidate_id, 0.0) * 0.25, item))
+            ranked_ids.add(candidate_id)
+            if len(ranked) >= limit:
+                break
+
     ranked.sort(key=lambda pair: pair[0], reverse=True)
     data = [item for _, item in ranked[:limit]]
     cached_page = _cache_tracks(data, db)
