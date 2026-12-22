@@ -444,3 +444,23 @@ def test_track_radio_excludes_recently_played_tracks(monkeypatch):
     ids = [item["id"] for item in response.json()["data"]]
     assert fresh_id in ids
     assert recent_id not in ids
+
+
+def test_discovery_preferences_are_created_once_and_can_be_updated():
+    auth = client.post("/api/v1/auth/anonymous", json=_device_credentials()).json()
+    headers = {"Authorization": f"Bearer {auth['access_token']}"}
+
+    first = client.get("/api/v1/me/discovery-preferences", headers=headers)
+    second = client.get("/api/v1/me/discovery-preferences", headers=headers)
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json() == {"preferred_artists": [], "excluded_tags": []}
+
+    updated = client.put(
+        "/api/v1/me/discovery-preferences",
+        headers=headers,
+        json={"preferred_artists": ["  MORGENSHTERN  "], "excluded_tags": ["remix"]},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["preferred_artists"] == ["MORGENSHTERN"]
+    assert updated.json()["excluded_tags"] == ["remix"]
