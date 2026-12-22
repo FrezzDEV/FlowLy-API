@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import settings
@@ -102,8 +103,18 @@ def _cache_track(raw: dict, db: Session, *, commit: bool = True) -> CatalogTrack
     if not values["title"] or not values["artist"]:
         raise HTTPException(502, "Deezer returned incomplete track metadata")
     if item is None:
-        item = CatalogTrack(deezer_id=deezer_id, **values)
-        db.add(item)
+        try:
+            with db.begin_nested():
+                item = CatalogTrack(deezer_id=deezer_id, **values)
+                db.add(item)
+                db.flush()
+        except IntegrityError:
+            # A parallel search/feed request may have inserted this Deezer ID.
+            item = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id))
+            if item is None:
+                raise
+            for key, value in values.items():
+                setattr(item, key, value)
     else:
         for key, value in values.items():
             setattr(item, key, value)
@@ -130,7 +141,12 @@ def _cache_tracks(raw_tracks: list[dict], db: Session) -> list[CatalogTrack]:
     unique: dict[int, dict] = {}
     for raw in raw_tracks:
         deezer_id = raw.get("id") if isinstance(raw, dict) else None
-        if isinstance(deezer_id, int):
+        if (
+            isinstance(deezer_id, int)
+            and str(raw.get("title") or "").strip()
+            and isinstance(raw.get("artist"), dict)
+            and str(raw["artist"].get("name") or "").strip()
+        ):
             unique[deezer_id] = raw
     items = [_cache_track(raw, db, commit=False) for raw in unique.values()]
     if items:
