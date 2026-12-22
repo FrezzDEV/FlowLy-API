@@ -1,9 +1,10 @@
 import json
+import logging
 import re
 from functools import wraps
 from threading import Lock
 from datetime import datetime, timedelta
-from time import sleep
+from time import monotonic, sleep
 from difflib import SequenceMatcher
 
 import httpx
@@ -19,6 +20,10 @@ from .music_models import CatalogTrack, LyricsCache, RecommendationCache, TrackL
 router = APIRouter(prefix="/api/v1", tags=["music catalog"])
 _SIMILAR_CACHE_LOCK = Lock()
 _STREAM_LOOKUP_LOCK = Lock()
+_DEEZER_REQUEST_LOCK = Lock()
+_DEEZER_RESPONSE_CACHE: dict[tuple, tuple[float, dict]] = {}
+_DEEZER_LAST_REQUEST_AT = 0.0
+_LOGGER = logging.getLogger(__name__)
 
 
 def _serialize_similar_requests(handler):
@@ -48,29 +53,106 @@ def _title_labels(title: str) -> list[str]:
 
 
 def _get_deezer(path: str, params: dict | None = None, timeout: float = 12) -> dict:
-    last_error = None
-    for attempt in range(3):
-        try:
-            response = httpx.get(
-                settings.deezer_api_base_url.rstrip("/") + path,
-                params=params,
-                timeout=timeout,
-                headers={"User-Agent": "FlowLy/1.0"},
-            )
-            if response.status_code in {429, 500, 502, 503, 504} and attempt < 2:
-                sleep(0.35 * (attempt + 1))
-                continue
-            response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, dict) or data.get("error"):
-                raise ValueError("Deezer returned an invalid response")
-            return data
-        except (httpx.HTTPError, ValueError) as exc:
-            last_error = exc
-            if attempt < 2:
-                sleep(0.35 * (attempt + 1))
-                continue
-    raise HTTPException(502, f"Deezer request failed after retries: {last_error}") from last_error
+    """Rate-limited, short-lived cached access to Deezer's public catalog API.
+
+    Several screens can request chart, radio, track metadata and similar data
+    simultaneously. Without a shared gate, one client navigation can burst
+    enough requests to trigger Deezer's upstream quota and turn every endpoint
+    into a misleading local 502.
+    """
+    global _DEEZER_LAST_REQUEST_AT
+    query = params or {}
+    cache_key = (path, tuple(sorted((str(key), str(value)) for key, value in query.items())))
+    now = monotonic()
+
+    with _DEEZER_REQUEST_LOCK:
+        cached = _DEEZER_RESPONSE_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return json.loads(json.dumps(cached[1]))
+        if cached:
+            _DEEZER_RESPONSE_CACHE.pop(cache_key, None)
+
+        last_error = None
+        last_status = None
+        for attempt in range(3):
+            # Keep the aggregate request rate below Deezer's documented public
+            # API quota even when FastAPI is serving multiple requests at once.
+            wait_for_slot = 0.16 - (monotonic() - _DEEZER_LAST_REQUEST_AT)
+            if wait_for_slot > 0:
+                sleep(wait_for_slot)
+            try:
+                response = httpx.get(
+                    settings.deezer_api_base_url.rstrip("/") + path,
+                    params=query,
+                    timeout=timeout,
+                    headers={
+                        "User-Agent": "FlowLy/1.0",
+                        "Accept": "application/json",
+                    },
+                )
+                _DEEZER_LAST_REQUEST_AT = monotonic()
+                last_status = response.status_code
+
+                if response.status_code == 403:
+                    body = response.text[:240].replace("\\n", " ")
+                    _LOGGER.error("Deezer access denied: status=403 path=%s body=%s", path, body)
+                    raise HTTPException(503, "Deezer is refusing requests from the API server (HTTP 403)")
+                if response.status_code == 429:
+                    retry_after = response.headers.get("Retry-After")
+                    try:
+                        delay = min(5.0, max(1.0, float(retry_after))) if retry_after else 1.0 + attempt
+                    except ValueError:
+                        delay = 1.0 + attempt
+                    _LOGGER.warning("Deezer rate limit: status=429 path=%s retry_in=%.1fs", path, delay)
+                    last_error = httpx.HTTPStatusError(
+                        "Deezer rate limit reached", request=response.request, response=response
+                    )
+                    if attempt < 2:
+                        sleep(delay)
+                        continue
+                    raise HTTPException(503, "Deezer rate limit reached; retry shortly")
+                if response.status_code in {500, 502, 503, 504} and attempt < 2:
+                    _LOGGER.warning("Deezer upstream error: status=%s path=%s attempt=%s", response.status_code, path, attempt + 1)
+                    last_error = httpx.HTTPStatusError(
+                        f"Deezer returned HTTP {response.status_code}",
+                        request=response.request,
+                        response=response,
+                    )
+                    sleep(0.5 * (attempt + 1))
+                    continue
+
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict) or data.get("error"):
+                    error = data.get("error") if isinstance(data, dict) else "invalid JSON payload"
+                    _LOGGER.warning("Deezer API error payload: path=%s error=%s", path, str(error)[:240])
+                    raise ValueError(f"Deezer API error: {str(error)[:180]}")
+
+                # A short TTL collapses duplicate screen requests without
+                # making search results or radio feeds stale for long.
+                ttl = 60 if path.startswith("/track/") else 20
+                _DEEZER_RESPONSE_CACHE[cache_key] = (monotonic() + ttl, data)
+                if len(_DEEZER_RESPONSE_CACHE) > 500:
+                    expired = [key for key, value in _DEEZER_RESPONSE_CACHE.items() if value[0] <= monotonic()]
+                    for key in expired:
+                        _DEEZER_RESPONSE_CACHE.pop(key, None)
+                return json.loads(json.dumps(data))
+            except HTTPException:
+                raise
+            except (httpx.HTTPError, ValueError) as exc:
+                last_error = exc
+                _LOGGER.warning(
+                    "Deezer request failed: path=%s status=%s attempt=%s error=%s",
+                    path, last_status, attempt + 1, str(exc)[:240],
+                )
+                if attempt < 2:
+                    sleep(0.35 * (attempt + 1))
+                    continue
+
+        raise HTTPException(
+            502,
+            f"Deezer request failed after retries (upstream_status={last_status}): {last_error}",
+        ) from last_error
 
 
 def _serialize_stream_lookups(handler):
@@ -177,7 +259,6 @@ def _public_track(item: CatalogTrack) -> dict:
 def _get_track(deezer_id: int, db: Session) -> CatalogTrack:
     item = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id))
     return item if item is not None else _cache_track(_get_deezer(f"/track/{deezer_id}"), db)
-
 
 @router.get("/search")
 def search_tracks(
@@ -357,8 +438,7 @@ def track_lyrics(deezer_id: int, db: Session = Depends(get_db)):
 
 
 def _lastfm(method: str, params: dict) -> dict:
-    if not settings.lastfm_api_key:
-        raise HTTPException(503, "LASTFM_API_KEY is not configured")
+    if not settings.lastfm_api_key:        raise HTTPException(503, "LASTFM_API_KEY is not configured")
     query = {"method": method, "api_key": settings.lastfm_api_key, "format": "json", **params}
     try:
         response = httpx.get("https://ws.audioscrobbler.com/2.0/", params=query, timeout=6)
