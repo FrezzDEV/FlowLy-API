@@ -102,3 +102,49 @@ def test_cached_recommendation_track_can_resolve_stream_without_deezer(monkeypat
     response = client.get(f"/api/v1/track/{deezer_id}/stream")
     assert response.status_code == 200
     assert response.json()["yt_video_id"] == "dQw4w9WgXcQ"
+
+
+
+def test_deezer_get_requests_are_cached_briefly(monkeypatch):
+    import httpx
+    from app import music_catalog
+
+    music_catalog._DEEZER_RESPONSE_CACHE.clear()
+    monkeypatch.setattr(music_catalog, "_DEEZER_LAST_REQUEST_AT", 0.0)
+    monkeypatch.setattr(music_catalog, "sleep", lambda seconds: None)
+    calls = []
+
+    def fake_get(url, params=None, timeout=12, headers=None):
+        calls.append((url, params))
+        request = httpx.Request("GET", url)
+        return httpx.Response(200, json={"data": [{"id": 123}]}, request=request)
+
+    monkeypatch.setattr(music_catalog.httpx, "get", fake_get)
+    first = music_catalog._get_deezer("/test/cache", {"q": "flowly-cache-test"})
+    second = music_catalog._get_deezer("/test/cache", {"q": "flowly-cache-test"})
+
+    assert first == second == {"data": [{"id": 123}]}
+    assert len(calls) == 1
+    music_catalog._DEEZER_RESPONSE_CACHE.clear()
+
+
+def test_deezer_forbidden_is_reported_as_upstream_unavailable(monkeypatch):
+    import httpx
+    from fastapi import HTTPException
+    from app import music_catalog
+
+    music_catalog._DEEZER_RESPONSE_CACHE.clear()
+    monkeypatch.setattr(music_catalog, "_DEEZER_LAST_REQUEST_AT", 0.0)
+    monkeypatch.setattr(music_catalog, "sleep", lambda seconds: None)
+
+    def fake_get(url, params=None, timeout=12, headers=None):
+        request = httpx.Request("GET", url)
+        return httpx.Response(403, text="forbidden", request=request)
+
+    monkeypatch.setattr(music_catalog.httpx, "get", fake_get)
+    try:
+        music_catalog._get_deezer("/test/forbidden")
+        assert False, "Expected Deezer 403 to be surfaced"
+    except HTTPException as exc:
+        assert exc.status_code == 503
+        assert "HTTP 403" in exc.detail
