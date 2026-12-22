@@ -255,3 +255,29 @@ def test_track_similar_falls_back_to_youtube_music_when_deezer_radio_fails(monke
     payload = response.json()["data"]
     assert len(payload) == 1
     assert payload[0]["title"] == "Related YouTube Track"
+
+
+def test_youtube_search_retries_general_results_when_song_filter_has_no_usable_rows(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from app import music_catalog
+
+    calls = []
+
+    class FakeYTMusic:
+        def __init__(self, **kwargs):
+            pass
+
+        def search(self, query, filter=None, limit=25):
+            calls.append(filter)
+            if filter == "songs":
+                return [{"videoId": "dQw4w9WgXcQ", "title": "Missing Duration",
+                         "artists": [{"name": "FlowLy"}]}]
+            return [{"videoId": "dQw4w9WgXcQ", "title": "Recovered Track",
+                     "artists": [{"name": "FlowLy"}], "duration": "3:33"}]
+
+    monkeypatch.setitem(sys.modules, "ytmusicapi", SimpleNamespace(YTMusic=FakeYTMusic))
+    rows = music_catalog._youtube_search("FlowLy", 10)
+    assert calls == ["songs", None]
+    assert len(rows) == 1
+    assert rows[0]["title"] == "Recovered Track"
