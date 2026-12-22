@@ -248,6 +248,9 @@ def _public_track(item: CatalogTrack) -> dict:
         "title_short": raw.get("title_short") or item.title,
         "isrc": item.isrc, "duration": item.duration_sec,
         "link": raw.get("link", ""), "preview": raw.get("preview", ""),
+        # Preserve provider identity for synthetic YouTube Music catalog IDs.
+        "provider": raw.get("provider", "deezer"),
+        "videoId": raw.get("videoId"),
         "artist": {"id": artist.get("id"), "name": item.artist,
                    "picture_xl": artist.get("picture_xl", ""),
                    "picture_big": artist.get("picture_big", "")},
@@ -543,6 +546,44 @@ def _deezer_match(title: str, artist: str, db: Session) -> dict | None:
     return _public_track(_cache_track(best[3], db))
 
 
+def _youtube_radio_tracks(track: CatalogTrack, limit: int, db: Session) -> list[dict]:
+    """Resolve related tracks through YouTube Music when Deezer is unavailable."""
+    if limit <= 0:
+        return []
+    metadata = json.loads(track.metadata_json or "{}")
+    video_id = track.yt_video_id or str(metadata.get("videoId") or "")
+    if not isinstance(video_id, str) or not YT_ID.fullmatch(video_id):
+        video_id = _match_youtube_music(track)
+    try:
+        from ytmusicapi import YTMusic
+        playlist = YTMusic(
+            language=settings.ytmusic_language,
+            location=settings.ytmusic_location,
+        ).get_watch_playlist(videoId=video_id, limit=min(50, limit + 5))
+    except Exception as exc:
+        _LOGGER.warning("YouTube Music radio unavailable: %s", str(exc)[:240])
+        return []
+
+    candidates = playlist.get("tracks") or playlist.get("videos") or []
+    mapped = []
+    seen = {track.deezer_id}
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        raw = _youtube_candidate_to_raw(candidate)
+        if raw is None or raw["id"] in seen:
+            continue
+        seen.add(raw["id"])
+        try:
+            mapped.append(_public_track(_cache_track(raw, db)))
+        except (HTTPException, IntegrityError):
+            db.rollback()
+            continue
+        if len(mapped) >= limit:
+            break
+    return mapped
+
+
 @router.get("/track/{deezer_id}/similar")
 @_serialize_similar_requests
 def track_similar(deezer_id: int, limit: int = Query(default=20, ge=1, le=50), db: Session = Depends(get_db)):
@@ -550,44 +591,70 @@ def track_similar(deezer_id: int, limit: int = Query(default=20, ge=1, le=50), d
     cached = db.scalar(select(RecommendationCache).where(RecommendationCache.track_id == track.id))
     ttl = timedelta(days=max(1, settings.music_cache_ttl_days))
     if cached is not None and datetime.utcnow() - cached.updated_at < ttl:
+        cached_data = json.loads(cached.similar_json)
         cached_tags = json.loads(cached.tags_json)
-        if cached_tags or not settings.lastfm_api_key:
-            return {"deezer_id": deezer_id, "data": json.loads(cached.similar_json), "tags": cached_tags}
+        # Empty cache results are retried instead of pinning a one-item queue.
+        if cached_data and (cached_tags or not settings.lastfm_api_key):
+            return {"deezer_id": deezer_id, "data": cached_data[:limit], "tags": cached_tags}
 
     mapped = []
     tags = []
     if settings.lastfm_api_key:
-        similar_data = _lastfm("track.getSimilar", {"artist": track.artist, "track": track.title, "limit": str(limit)})
-        tag_data = _lastfm("track.getTopTags", {"artist": track.artist, "track": track.title})
-        similar_raw = ((similar_data.get("similartracks") or {}).get("track") or [])
-        tags_raw = ((tag_data.get("toptags") or {}).get("tag") or [])
-        if isinstance(similar_raw, dict):
-            similar_raw = [similar_raw]
-        if isinstance(tags_raw, dict):
-            tags_raw = [tags_raw]
-        for item in similar_raw[:limit]:
-            if not isinstance(item, dict):
-                continue
-            artist_data = item.get("artist") or {}
-            title, artist = str(item.get("name") or ""), str(artist_data.get("name") or "")
-            if title and artist:
+        try:
+            similar_data = _lastfm("track.getSimilar", {
+                "artist": track.artist, "track": track.title, "limit": str(limit)
+            })
+            tag_data = _lastfm("track.getTopTags", {
+                "artist": track.artist, "track": track.title
+            })
+            similar_raw = ((similar_data.get("similartracks") or {}).get("track") or [])
+            tags_raw = ((tag_data.get("toptags") or {}).get("tag") or [])
+            if isinstance(similar_raw, dict):
+                similar_raw = [similar_raw]
+            if isinstance(tags_raw, dict):
+                tags_raw = [tags_raw]
+            for item in similar_raw[:limit]:
+                if not isinstance(item, dict):
+                    continue
+                artist_data = item.get("artist") or {}
+                title = str(item.get("name") or "").strip()
+                artist = str(artist_data.get("name") or "").strip()
+                if not title or not artist:
+                    continue
                 try:
                     result = _deezer_match(title, artist, db)
                 except HTTPException:
                     result = None
                 if result:
                     mapped.append(result)
-        tags = [{"name": str(item.get("name", "")), "count": int(item.get("count") or 0)} for item in tags_raw if isinstance(item, dict) and item.get("name")]
+            tags = [
+                {"name": str(item.get("name", "")), "count": int(item.get("count") or 0)}
+                for item in tags_raw if isinstance(item, dict) and item.get("name")
+            ]
+        except Exception as exc:
+            _LOGGER.warning("Last.fm recommendations unavailable: %s", str(exc)[:240])
     else:
-        # Keep recommendations functional without a Last.fm key; genre tags stay empty.
-        radio_data = _get_deezer(f"/track/{deezer_id}/radio", {"limit": limit})
-        radio_raw = radio_data.get("data", [])
-        for item in radio_raw[:limit]:
-            if isinstance(item, dict):
-                try:
-                    mapped.append(_public_track(_cache_track(item, db)))
-                except HTTPException:
-                    continue
+        try:
+            radio_data = _get_deezer(f"/track/{deezer_id}/radio", {"limit": limit})
+            for item in radio_data.get("data", [])[:limit]:
+                if isinstance(item, dict):
+                    try:
+                        mapped.append(_public_track(_cache_track(item, db)))
+                    except HTTPException:
+                        continue
+        except HTTPException as exc:
+            _LOGGER.warning("Deezer radio unavailable; using YouTube Music: %s", exc.detail)
+
+    # Last.fm results cannot be resolved through Deezer while the upstream
+    # blocks Render. Fill missing recommendations from YouTube Music radio.
+    if len(mapped) < limit:
+        try:
+            fallback = _youtube_radio_tracks(track, limit - len(mapped), db)
+            known = {int(item.get("id", 0)) for item in mapped}
+            mapped.extend(item for item in fallback if int(item.get("id", 0)) not in known)
+        except Exception as exc:
+            _LOGGER.warning("YouTube Music recommendation fallback failed: %s", str(exc)[:240])
+
     if cached is None:
         cached = RecommendationCache(track_id=track.id)
         db.add(cached)
@@ -595,4 +662,4 @@ def track_similar(deezer_id: int, limit: int = Query(default=20, ge=1, le=50), d
     cached.tags_json = json.dumps(tags, ensure_ascii=False)
     cached.updated_at = datetime.utcnow()
     db.commit()
-    return {"deezer_id": deezer_id, "data": mapped, "tags": tags}
+    return {"deezer_id": deezer_id, "data": mapped[:limit], "tags": tags}

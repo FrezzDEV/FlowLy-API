@@ -196,3 +196,62 @@ def test_default_search_falls_back_to_youtube_without_deezer(monkeypatch):
     assert payload
     assert payload[0]["title"] == "Fallback Track"
     assert payload[0]["search_source"] == "youtube_music"
+
+
+def test_public_track_preserves_youtube_provider_identity():
+    from app import music_catalog
+    from app.music_models import CatalogTrack
+    from sqlalchemy import select
+
+    deezer_id = 8_123_456_789_012_345_678
+    raw = {
+        "id": deezer_id,
+        "title": "YouTube Catalog Identity",
+        "duration": 180,
+        "provider": "youtube_music",
+        "videoId": "dQw4w9WgXcQ",
+        "artist": {"name": "FlowLy Artist"},
+        "album": {"title": "FlowLy Album"},
+    }
+    with SessionLocal() as db:
+        rows = music_catalog._cache_tracks([raw], db)
+        assert len(rows) == 1
+        public = music_catalog._public_track(rows[0])
+        assert public["provider"] == "youtube_music"
+        assert public["videoId"] == "dQw4w9WgXcQ"
+
+
+def test_track_similar_falls_back_to_youtube_music_when_deezer_radio_fails(monkeypatch):
+    from fastapi import HTTPException
+    from app import music_catalog
+
+    deezer_id = 2_612_345_678
+    raw = {
+        "id": deezer_id,
+        "title": "Radio Fallback Seed",
+        "duration": 180,
+        "artist": {"name": "FlowLy Test Artist"},
+        "album": {"title": "FlowLy Test Album"},
+    }
+    with SessionLocal() as db:
+        rows = music_catalog._cache_tracks([raw], db)
+        assert rows
+    monkeypatch.setattr(music_catalog.settings, "lastfm_api_key", "")
+    monkeypatch.setattr(
+        music_catalog, "_get_deezer",
+        lambda *args, **kwargs: (_ for _ in ()).throw(HTTPException(503, "Deezer blocked")),
+    )
+    monkeypatch.setattr(
+        music_catalog, "_youtube_radio_tracks",
+        lambda track, limit, db: [{
+            "id": 8_123_456_789_012_345_678,
+            "title": "Related YouTube Track",
+            "artist": {"name": "Related Artist"},
+            "album": {"title": "Related Album"},
+        }],
+    )
+    response = client.get(f"/api/v1/track/{deezer_id}/similar?limit=10")
+    assert response.status_code == 200
+    payload = response.json()["data"]
+    assert len(payload) == 1
+    assert payload[0]["title"] == "Related YouTube Track"
