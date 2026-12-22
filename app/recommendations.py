@@ -60,6 +60,9 @@ def _get_or_create_user_row(model, user_id: int, db: Session):
             row = model(user_id=user_id)
             db.add(row)
             db.flush()
+        # Persist default rows even on read-only GET endpoints.
+        db.commit()
+        db.refresh(row)
         return row
     except IntegrityError:
         # Another request created the row between SELECT and INSERT.
