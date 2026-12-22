@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.db import SessionLocal
 
 client = TestClient(app)
 
@@ -65,3 +66,39 @@ def test_track_route_accepts_deezer_ids_above_int32(monkeypatch):
     response = client.get(f"/api/v1/track/{deezer_id}")
     assert response.status_code == 200
     assert response.json()["id"] == deezer_id
+
+
+def test_cached_recommendation_track_can_resolve_stream_without_deezer(monkeypatch):
+    from app import music_catalog
+    from app.music_models import CatalogTrack
+    from sqlalchemy import select
+
+    deezer_id = 2_600_000_000
+    raw = {
+        "id": deezer_id,
+        "title": "Cached Radio Track",
+        "isrc": "TEST-CACHE-STREAM",
+        "duration": 184,
+        "artist": {"id": 42, "name": "FlowLy Test Artist"},
+        "album": {"title": "FlowLy Test Album", "cover_xl": ""},
+    }
+    with SessionLocal() as db:
+        cached = music_catalog._cache_tracks([raw], db)
+        assert len(cached) == 1
+        assert db.scalar(
+            select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id)
+        ) is not None
+
+    monkeypatch.setattr(
+        music_catalog,
+        "_match_youtube_music",
+        lambda track: "dQw4w9WgXcQ",
+    )
+    monkeypatch.setattr(
+        music_catalog,
+        "_get_deezer",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected Deezer lookup")),
+    )
+    response = client.get(f"/api/v1/track/{deezer_id}/stream")
+    assert response.status_code == 200
+    assert response.json()["yt_video_id"] == "dQw4w9WgXcQ"
