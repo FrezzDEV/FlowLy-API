@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app.main import app
 from app.db import SessionLocal
-from app.models import AnonymousDevice, User
+from app.models import AnonymousDevice, User, UserDiscoveryPreferences
 from app.music_models import CatalogTrack
 from app.recommendations import _event_signal
 from app.models import UserEvent
@@ -455,6 +455,13 @@ def test_discovery_preferences_are_created_once_and_can_be_updated():
     assert first.status_code == 200
     assert second.status_code == 200
     assert second.json() == {"preferred_artists": [], "excluded_tags": []}
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(UserDiscoveryPreferences).where(
+                UserDiscoveryPreferences.user_id == auth["user_id"]
+            )
+        ).all()
+        assert len(rows) == 1
 
     updated = client.put(
         "/api/v1/me/discovery-preferences",
