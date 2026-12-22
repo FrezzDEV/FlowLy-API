@@ -16,7 +16,7 @@ from .auth import create_access_token, current_user, hash_password
 from .db import get_db
 from .models import AnonymousDevice, User, UserEvent, UserFilterSettings, UserTasteProfile, UserDiscoveryPreferences
 from .music_models import CatalogTrack, RecommendationCache, TrackAiReport
-from .music_catalog import _cache_track, _get_deezer, _get_track, _public_track, track_similar
+from .music_catalog import _cache_track, _cache_tracks, _get_deezer, _get_track, _public_track, track_similar
 
 router = APIRouter(prefix="/api/v1", tags=["recommendations and identity"])
 
@@ -676,7 +676,8 @@ def recommendation_feed(
 ):
     pool, diagnostics = _candidate_pool(user, db, limit + offset, language=language)
     page = pool[offset:offset + limit]
-    return {"data": page, "limit": limit, "offset": offset, "has_more": offset + limit < len(pool), "personalized": diagnostics["personalized"]}
+    cached_page = _cache_tracks(page, db)
+    return {"data": [_public_track(item) for item in cached_page], "limit": limit, "offset": offset, "has_more": offset + limit < len(pool), "personalized": diagnostics["personalized"]}
 
 
 @router.get("/recommendations/discover")
@@ -690,7 +691,9 @@ def recommendation_discover(
     # Discover intentionally favours less familiar artists while retaining taste relevance.
     artists, _, events = _taste(user.id, db)
     fresh = [item for item in pool if str((item.get("artist") or {}).get("name") or "").casefold() not in artists]
-    return {"data": (fresh or pool)[:limit], "personalized": diagnostics["personalized"], "mode": "discovery"}
+    selected = (fresh or pool)[:limit]
+    cached_page = _cache_tracks(selected, db)
+    return {"data": [_public_track(item) for item in cached_page], "personalized": diagnostics["personalized"], "mode": "discovery"}
 
 
 @router.get("/tracks/{deezer_id}/radio")
@@ -814,6 +817,7 @@ def track_radio(
         ranked.append((score, item))
 
     ranked.sort(key=lambda pair: pair[0], reverse=True)
-    data = [item for _, item in ranked]
-    return {"seed_deezer_id": deezer_id, "data": data[:limit]}
+    data = [item for _, item in ranked[:limit]]
+    cached_page = _cache_tracks(data, db)
+    return {"seed_deezer_id": deezer_id, "data": [_public_track(item) for item in cached_page]}
 
