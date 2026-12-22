@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import hashlib
 from functools import wraps
 from threading import Lock
 from datetime import datetime, timedelta
@@ -256,6 +257,72 @@ def _public_track(item: CatalogTrack) -> dict:
     }
 
 
+
+def _youtube_candidate_to_raw(candidate: dict) -> dict | None:
+    """Convert a YouTube Music song into FlowLy's numeric catalog identity.
+
+    The synthetic ID is deterministic and lives in a separate high numeric
+    namespace; the original YouTube video ID remains the playback identity.
+    """
+    video_id = str(candidate.get("videoId") or "").strip()
+    title = str(candidate.get("title") or "").strip()
+    artists = candidate.get("artists") or []
+    artist = ", ".join(
+        str(row.get("name") or "").strip()
+        for row in artists if isinstance(row, dict) and row.get("name")
+    )
+    if not YT_ID.fullmatch(video_id) or not title or not artist:
+        return None
+    duration = _duration_seconds(candidate.get("duration_seconds") or candidate.get("duration"))
+    if not duration or duration <= 0:
+        return None
+    digest = hashlib.sha256(("yt:" + video_id).encode("utf-8")).hexdigest()
+    synthetic_id = 8_000_000_000_000_000_000 + (int(digest[:15], 16) % 900_000_000_000_000_000)
+    thumbnails = candidate.get("thumbnails") or []
+    cover = ""
+    if thumbnails and isinstance(thumbnails[-1], dict):
+        cover = str(thumbnails[-1].get("url") or "")
+    album = candidate.get("album") or {}
+    return {
+        "id": synthetic_id, "title": title, "title_short": title,
+        "isrc": None, "duration": duration, "link": "",
+        "preview": "", "provider": "youtube_music", "videoId": video_id,
+        "artist": {"id": None, "name": artist, "picture_xl": "", "picture_big": ""},
+        "album": {"id": None, "title": str(album.get("name") or ""),
+                  "cover_xl": cover, "cover_big": cover, "cover_medium": cover},
+    }
+
+
+def _youtube_search(query: str, limit: int) -> list[dict]:
+    try:
+        from ytmusicapi import YTMusic
+        candidates = YTMusic(language=settings.ytmusic_language, location=settings.ytmusic_location).search(
+            query, filter="songs", limit=min(25, max(1, limit))
+        )
+    except Exception as exc:
+        _LOGGER.exception("YouTube Music search failed")
+        raise HTTPException(503, "YouTube Music catalog is temporarily unavailable") from exc
+    return [raw for candidate in candidates if isinstance(candidate, dict)
+            for raw in [_youtube_candidate_to_raw(candidate)] if raw]
+
+
+def _youtube_chart(limit: int) -> list[dict]:
+    try:
+        from ytmusicapi import YTMusic
+        chart = YTMusic(language=settings.ytmusic_language, location=settings.ytmusic_location).get_charts(
+            country=settings.ytmusic_location
+        )
+        songs = chart.get("songs") or {}
+        candidates = songs.get("results") or songs.get("items") or []
+        if not candidates:
+            candidates = chart.get("videos") or chart.get("trending") or []
+        return [raw for candidate in candidates[:limit] if isinstance(candidate, dict)
+                for raw in [_youtube_candidate_to_raw(candidate)] if raw]
+    except Exception as exc:
+        _LOGGER.exception("YouTube Music chart fallback failed")
+        raise HTTPException(503, "Both Deezer and YouTube Music charts are unavailable") from exc
+
+
 def _get_track(deezer_id: int, db: Session) -> CatalogTrack:
     item = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id))
     return item if item is not None else _cache_track(_get_deezer(f"/track/{deezer_id}"), db)
@@ -272,48 +339,44 @@ def search_tracks(
         return {"data": []}
     output = []
     seen = set()
+    deezer_failed = False
     if provider in {"all", "deezer"}:
         deezer_limit = max(1, limit // 2) if provider == "all" else limit
-        data = _get_deezer("/search", {"q": q.strip(), "limit": deezer_limit, "index": index})
-        for raw in data.get("data", []):
-            if isinstance(raw, dict):
-                item = _cache_track(raw, db)
-                if item.deezer_id not in seen:
-                    output.append(_public_track(item))
-                    seen.add(item.deezer_id)
-    if provider in {"all", "youtube"}:
         try:
-            from ytmusicapi import YTMusic
-            candidates = YTMusic().search(q.strip(), filter="songs", limit=min(12, limit))
-        except Exception as exc:
-            if provider == "youtube":
-                raise HTTPException(503, "YouTube Music search is temporarily unavailable") from exc
-            candidates = []
-        for candidate in candidates:
-            if not isinstance(candidate, dict):
-                continue
-            artist_rows = candidate.get("artists") or []
-            artist = ", ".join(str(row.get("name", "")) for row in artist_rows if isinstance(row, dict))
-            title = str(candidate.get("title") or "").strip()
-            if not title or not artist:
-                continue
-            try:
-                matched = _deezer_match(title, artist, db)
-            except HTTPException:
-                matched = None
-            if matched and matched.get("id") not in seen:
-                matched["search_source"] = "youtube_music"
-                output.append(matched)
-                seen.add(matched["id"])
+            data = _get_deezer("/search", {"q": q.strip(), "limit": deezer_limit, "index": index})
+            for raw in data.get("data", []):
+                if isinstance(raw, dict):
+                    item = _cache_track(raw, db)
+                    if item.deezer_id not in seen:
+                        output.append(_public_track(item))
+                        seen.add(item.deezer_id)
+        except HTTPException:
+            deezer_failed = True
+            _LOGGER.warning("Deezer search unavailable; falling back to standalone YouTube Music catalog")
+    # "deezer" remains the compatibility default, but it no longer makes
+    # playback/search unavailable when Deezer blocks the Render IP.
+    if provider == "youtube" or provider == "all" or (provider == "deezer" and (deezer_failed or not output)):
+        candidates = _youtube_search(q.strip(), limit - len(output))
+        for raw in candidates:
+            item = _cache_track(raw, db)
+            if item.deezer_id not in seen:
+                result = _public_track(item)
+                result["search_source"] = "youtube_music"
+                output.append(result)
+                seen.add(item.deezer_id)
             if len(output) >= limit:
                 break
-    return {"data": output[:limit], "providers": ["deezer", "youtube_music"] if provider == "all" else [provider]}
+    return {"data": output[:limit], "providers": ["deezer", "youtube_music"] if provider in {"all", "deezer"} else ["youtube_music"]}
 
 
 @router.get("/chart")
 def chart_tracks(limit: int = Query(default=40, ge=1, le=100), db: Session = Depends(get_db)):
-    data = _get_deezer("/chart/0/tracks", {"limit": limit})
-    items = [_cache_track(raw, db) for raw in data.get("data", []) if isinstance(raw, dict)]
+    try:
+        data = _get_deezer("/chart/0/tracks", {"limit": limit})
+        items = [_cache_track(raw, db) for raw in data.get("data", []) if isinstance(raw, dict)]
+    except HTTPException:
+        _LOGGER.warning("Deezer chart unavailable; using YouTube Music chart")
+        items = [_cache_track(raw, db) for raw in _youtube_chart(limit)]
     return {"data": [_public_track(item) for item in items]}
 
 
@@ -380,7 +443,11 @@ def track_stream_id(
         track.yt_video_id = None
         db.commit()
     if not track.yt_video_id:
-        track.yt_video_id = _match_youtube_music(track)
+        metadata = json.loads(track.metadata_json or "{}")
+        if metadata.get("provider") == "youtube_music" and YT_ID.fullmatch(str(metadata.get("videoId") or "")):
+            track.yt_video_id = str(metadata["videoId"])
+        else:
+            track.yt_video_id = _match_youtube_music(track)
         track.updated_at = datetime.utcnow()
         db.commit()
         db.refresh(track)
