@@ -270,6 +270,9 @@ def _youtube_candidate_to_raw(candidate: dict) -> dict | None:
     video_id = str(candidate.get("videoId") or "").strip()
     title = str(candidate.get("title") or "").strip()
     artists = candidate.get("artists") or []
+    if not artists and candidate.get("artist"):
+        fallback_artist = candidate.get("artist")
+        artists = [fallback_artist] if isinstance(fallback_artist, dict) else [{"name": fallback_artist}]
     artist = ", ".join(
         str(row.get("name") or "").strip()
         for row in artists if isinstance(row, dict) and row.get("name")
@@ -299,14 +302,30 @@ def _youtube_candidate_to_raw(candidate: dict) -> dict | None:
 def _youtube_search(query: str, limit: int) -> list[dict]:
     try:
         from ytmusicapi import YTMusic
-        candidates = YTMusic(language=settings.ytmusic_language, location=settings.ytmusic_location).search(
-            query, filter="songs", limit=min(25, max(1, limit))
+        client = YTMusic(language=settings.ytmusic_language, location=settings.ytmusic_location)
+        page_size = min(25, max(1, limit))
+        candidates = client.search(query, filter="songs", limit=page_size)
+        converted = [
+            raw for candidate in candidates if isinstance(candidate, dict)
+            for raw in [_youtube_candidate_to_raw(candidate)] if raw
+        ]
+        # Some regional queries are classified as videos rather than songs by
+        # YouTube Music. Retry the general search only when song filtering
+        # returned no usable catalog rows.
+        if not converted:
+            candidates = client.search(query, limit=page_size)
+            converted = [
+                raw for candidate in candidates if isinstance(candidate, dict)
+                for raw in [_youtube_candidate_to_raw(candidate)] if raw
+            ]
+        _LOGGER.info(
+            "YouTube Music search completed: query=%r candidates=%s usable=%s",
+            query[:80], len(candidates), len(converted),
         )
+        return converted
     except Exception as exc:
         _LOGGER.exception("YouTube Music search failed")
         raise HTTPException(503, "YouTube Music catalog is temporarily unavailable") from exc
-    return [raw for candidate in candidates if isinstance(candidate, dict)
-            for raw in [_youtube_candidate_to_raw(candidate)] if raw]
 
 
 def _youtube_chart(limit: int) -> list[dict]:
