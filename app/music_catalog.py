@@ -552,7 +552,7 @@ def _youtube_radio_tracks(track: CatalogTrack, limit: int, db: Session) -> list[
         return []
     metadata = json.loads(track.metadata_json or "{}")
     video_id = track.yt_video_id or str(metadata.get("videoId") or "")
-    if not YT_ID.fullmatch(video_id):
+    if not isinstance(video_id, str) or not YT_ID.fullmatch(video_id):
         video_id = _match_youtube_music(track)
     try:
         from ytmusicapi import YTMusic
