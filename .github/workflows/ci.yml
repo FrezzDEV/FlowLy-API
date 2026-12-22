@@ -20,6 +20,14 @@ jobs:
         run: python -m pytest -q
         env:
           PYTHONPATH: .
+      - name: Validate Oracle ARM64 Compose configuration
+        env:
+          POSTGRES_PASSWORD: test-postgres-password
+          JWT_SECRET: test-jwt-secret
+          FLOWLY_DOMAIN: flowly-api.example.invalid
+          DUCKDNS_SUBDOMAIN: flowly-api
+          DUCKDNS_TOKEN: test-duckdns-token
+        run: docker compose -f compose.oracle.yml config --quiet
       - name: Check import and route registration
         env:
           PYTHONPATH: .
