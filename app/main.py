@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import func, inspect, or_, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .auth import create_access_token, current_user, hash_password, verify_password
@@ -98,12 +98,20 @@ async def limit_api_requests(request: Request, call_next):
 
 def _get_filters(user_id: int, db: Session) -> UserFilterSettings:
     filters = db.scalar(select(UserFilterSettings).where(UserFilterSettings.user_id == user_id))
-    if filters is None:
-        filters = UserFilterSettings(user_id=user_id)
-        db.add(filters)
-        db.commit()
-        db.refresh(filters)
-    return filters
+    if filters is not None:
+        return filters
+    try:
+        with db.begin_nested():
+            filters = UserFilterSettings(user_id=user_id)
+            db.add(filters)
+            db.flush()
+        return filters
+    except IntegrityError:
+        # Another request created this user's settings after our initial SELECT.
+        filters = db.scalar(select(UserFilterSettings).where(UserFilterSettings.user_id == user_id))
+        if filters is None:
+            raise
+        return filters
 
 
 def _filter_tracks(tracks: list[Track], filters: UserFilterSettings, db: Session) -> list[Track]:
