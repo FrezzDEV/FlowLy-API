@@ -1,0 +1,114 @@
+services:
+  db:
+    image: postgres:17-alpine
+    platform: linux/arm64
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: flowly
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/oracle/.env}
+      POSTGRES_DB: flowly
+    volumes:
+      - flowly_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flowly -d flowly"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    platform: linux/arm64
+    restart: unless-stopped
+    init: true
+    environment:
+      PORT: "8000"
+      APP_NAME: "FlowLy API"
+      ENVIRONMENT: production
+      DATABASE_URL: postgresql+psycopg://flowly:${POSTGRES_PASSWORD}@db:5432/flowly
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in deploy/oracle/.env}
+      JWT_ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: "43200"
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      DOWNLOADS_ENABLED: "false"
+      DEEZER_API_BASE_URL: https://api.deezer.com
+      LASTFM_API_KEY: ${LASTFM_API_KEY:-}
+      LRCLIB_API_BASE_URL: https://lrclib.net
+      YTMUSIC_LANGUAGE: ${YTMUSIC_LANGUAGE:-ru}
+      YTMUSIC_LOCATION: ${YTMUSIC_LOCATION:-UA}
+      MUSIC_CACHE_TTL_DAYS: ${MUSIC_CACHE_TTL_DAYS:-14}
+    depends_on:
+      db:
+        condition: service_healthy
+    expose:
+      - "8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    platform: linux/arm64
+    restart: unless-stopped
+    environment:
+      FLOWLY_DOMAIN: ${FLOWLY_DOMAIN:?Set FLOWLY_DOMAIN in deploy/oracle/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/oracle/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  duckdns:
+    image: lscr.io/linuxserver/duckdns:latest
+    platform: linux/arm64
+    restart: unless-stopped
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: ${TZ:-Europe/Kyiv}
+      SUBDOMAINS: ${DUCKDNS_SUBDOMAIN:?Set DUCKDNS_SUBDOMAIN in deploy/oracle/.env}
+      TOKEN: ${DUCKDNS_TOKEN:?Set DUCKDNS_TOKEN in deploy/oracle/.env}
+      LOG_FILE: "false"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  flowly_pg:
+  caddy_data:
+  caddy_config:
