@@ -279,12 +279,16 @@ def _youtube_candidate_to_raw(candidate: dict) -> dict | None:
     )
     if not YT_ID.fullmatch(video_id) or not title or not artist:
         return None
-    duration = _duration_seconds(candidate.get("duration_seconds") or candidate.get("duration"))
+    # Watch playlists (radio) use "length"/"thumbnail"; search results use
+    # "duration"/"thumbnails".
+    duration = _duration_seconds(
+        candidate.get("duration_seconds") or candidate.get("duration") or candidate.get("length")
+    )
     if not duration or duration <= 0:
         return None
     digest = hashlib.sha256(("yt:" + video_id).encode("utf-8")).hexdigest()
     synthetic_id = 8_000_000_000_000_000_000 + (int(digest[:15], 16) % 900_000_000_000_000_000)
-    thumbnails = candidate.get("thumbnails") or []
+    thumbnails = candidate.get("thumbnails") or candidate.get("thumbnail") or []
     cover = ""
     if thumbnails and isinstance(thumbnails[-1], dict):
         cover = str(thumbnails[-1].get("url") or "")
