@@ -2,6 +2,8 @@ import uuid
 from datetime import datetime
 
 import app.recommendations as recommendation_module
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -13,6 +15,11 @@ from app.recommendations import _event_signal
 from app.models import UserEvent
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_youtube_search(monkeypatch):
+    monkeypatch.setattr(recommendation_module, "_youtube_search", lambda query, limit: [])
 
 
 def _device_credentials():
@@ -510,3 +517,58 @@ def test_track_radio_falls_back_to_same_artist_when_no_other_candidates_exist(mo
     assert response.status_code == 200
     ids = [item["id"] for item in response.json()["data"]]
     assert same_artist_id in ids
+
+
+def test_track_radio_uses_youtube_search_when_radio_sources_are_down(monkeypatch):
+    auth = client.post("/api/v1/auth/anonymous", json=_device_credentials()).json()
+    suffix = int(uuid.uuid4().hex[:7], 16)
+    seed_id = 3500000000 + suffix
+
+    def youtube_row(offset, title):
+        return {
+            "id": 8_100_000_000_000_000_000 + suffix * 10 + offset,
+            "title": title,
+            "duration": 180,
+            "provider": "youtube_music",
+            "videoId": "dQw4w9WgXcQ",
+            "artist": {"id": None, "name": "Outage Artist"},
+            "album": {"id": None, "title": ""},
+        }
+
+    with SessionLocal() as db:
+        db.add(CatalogTrack(
+            deezer_id=seed_id,
+            title="Outage Seed",
+            artist="Outage Artist",
+            album="",
+            duration_sec=180,
+            metadata_json="{}",
+        ))
+        db.commit()
+
+    def deezer_blocked(*args, **kwargs):
+        raise HTTPException(503, "Deezer HTTP 403")
+
+    monkeypatch.setattr(recommendation_module, "_get_deezer", deezer_blocked)
+    monkeypatch.setattr(
+        recommendation_module,
+        "track_similar",
+        lambda deezer_id, limit, db: {"data": [], "tags": []},
+    )
+    queries = []
+
+    def fake_search(query, limit):
+        queries.append(query)
+        return [youtube_row(1, "Outage Seed"), youtube_row(2, "Second"), youtube_row(3, "Third")]
+
+    monkeypatch.setattr(recommendation_module, "_youtube_search", fake_search)
+    response = client.get(
+        f"/api/v1/tracks/{seed_id}/radio?limit=10",
+        headers={"Authorization": f"Bearer {auth['access_token']}"},
+    )
+
+    assert response.status_code == 200
+    assert queries == ["Outage Artist"]
+    data = response.json()["data"]
+    assert [item["title"] for item in data] == ["Second", "Third"]
+    assert data[0]["videoId"] == "dQw4w9WgXcQ"

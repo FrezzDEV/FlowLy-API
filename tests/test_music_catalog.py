@@ -169,6 +169,21 @@ def test_youtube_candidate_becomes_standalone_catalog_track():
     assert YT_ID.fullmatch(raw["videoId"])
 
 
+def test_youtube_radio_candidate_fields_are_accepted():
+    from app.music_catalog import _youtube_candidate_to_raw
+
+    raw = _youtube_candidate_to_raw({
+        "videoId": "dQw4w9WgXcQ",
+        "title": "Radio Track",
+        "artists": [{"name": "Radio Artist"}],
+        "length": "3:33",
+        "thumbnail": [{"url": "https://example.com/radio.jpg"}],
+    })
+    assert raw is not None
+    assert raw["duration"] == 213
+    assert raw["album"]["cover_xl"] == "https://example.com/radio.jpg"
+
+
 def test_default_search_falls_back_to_youtube_without_deezer(monkeypatch):
     from fastapi import HTTPException
     from app import music_catalog

@@ -16,7 +16,15 @@ from .auth import create_access_token, current_user, hash_password
 from .db import get_db
 from .models import AnonymousDevice, User, UserEvent, UserFilterSettings, UserTasteProfile, UserDiscoveryPreferences
 from .music_models import CatalogTrack, RecommendationCache, TrackAiReport
-from .music_catalog import _cache_track, _cache_tracks, _get_deezer, _get_track, _public_track, track_similar
+from .music_catalog import (
+    _cache_track,
+    _cache_tracks,
+    _get_deezer,
+    _get_track,
+    _public_track,
+    _youtube_search,
+    track_similar,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["recommendations and identity"])
 
@@ -43,6 +51,25 @@ class DiscoveryPreferencesIn(BaseModel):
 class AiReportIn(BaseModel):
     reason: str = Field(default="suspected_ai", pattern=r"^(suspected_ai|incorrect_metadata|other)$")
     details: str | None = Field(default=None, max_length=1000)
+
+
+def _youtube_artist_candidates(seed: CatalogTrack, limit: int) -> list[dict]:
+    """Songs found by the seed artist's name, for when radio sources are down."""
+    artist = seed.artist.split(",")[0].strip()
+    if not artist:
+        return []
+    try:
+        rows = _youtube_search(artist, min(25, max(10, limit)))
+    except Exception:
+        return []
+    seen_titles = {seed.title.strip().casefold()}
+    output = []
+    for item in rows:
+        title = str(item.get("title") or "").strip().casefold()
+        if title and title not in seen_titles:
+            seen_titles.add(title)
+            output.append(item)
+    return output
 
 
 def _get_or_create_user_row(model, user_id: int, db: Session):
@@ -823,6 +850,11 @@ def track_radio(
     # one-track queue when provider radio only returns tracks by the seed artist.
     # Fill the remaining slots with valid same-artist tracks as a last resort.
     if len(ranked) < min(5, limit):
+        # Deezer can refuse the server and YouTube Music radio can fail at the
+        # same time; its search keeps working, so autoplay does not run dry.
+        for index, item in enumerate(_youtube_artist_candidates(seed, limit)):
+            candidates.setdefault(item["id"], item)
+            affinities.setdefault(item["id"], max(0.1, 0.5 - index * 0.01))
         ranked_ids = {
             int(item.get("id", 0))
             for _, item in ranked
