@@ -48,6 +48,7 @@ from .theme_features import router as theme_features_router
 from . import music_models  # Register catalog cache tables before create_all.
 from .music_catalog import router as music_catalog_router
 from .recommendations import router as recommendations_router
+from .rooms import router as rooms_router
 
 Base.metadata.create_all(bind=engine)
 upgrade_catalog_deezer_id()
@@ -55,6 +56,7 @@ app = FastAPI(title=settings.app_name, version="0.3.0")
 app.include_router(theme_features_router)
 app.include_router(music_catalog_router)
 app.include_router(recommendations_router)
+app.include_router(rooms_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list or ["*"],
