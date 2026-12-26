@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from .auth import create_access_token, current_user, hash_password
 from .db import get_db
 from .models import AnonymousDevice, User, UserEvent, UserFilterSettings, UserTasteProfile, UserDiscoveryPreferences
-from .music_models import CatalogTrack, RecommendationCache, TrackAiReport
+from .music_models import CatalogTrack, RecommendationCache, TrackAiReport, TrackLabel
 from .music_catalog import _cache_track, _cache_tracks, _get_deezer, _get_track, _public_track, track_similar
 
 router = APIRouter(prefix="/api/v1", tags=["recommendations and identity"])
@@ -98,6 +98,36 @@ def set_discovery_preferences(data: DiscoveryPreferencesIn, user: User = Depends
 def search_artists(q: str = Query(min_length=1, max_length=100), limit: int = Query(default=20, ge=1, le=30)):
     result = _get_deezer("/search/artist", {"q": q.strip(), "limit": limit})
     return {"data": [{"id": item.get("id"), "name": item.get("name"), "picture": item.get("picture_medium") or item.get("picture_big")} for item in result.get("data", []) if isinstance(item, dict) and item.get("id")]}
+
+
+# One listener's report is not proof: a track is marked once this many agree, a
+# report is confirmed, or its own title says it was generated.
+AI_REPORTS_TO_MARK = 3
+
+
+@router.get("/tracks/ai-flags")
+def ai_flags(ids: str = Query(min_length=1, max_length=1000), db: Session = Depends(get_db)):
+    wanted = [int(part) for part in ids.split(",")[:50] if part.strip().isdigit() and len(part.strip()) <= 18]
+    if not wanted:
+        return {"ids": []}
+    reported = db.execute(
+        select(CatalogTrack.deezer_id, TrackAiReport.user_id, TrackAiReport.status)
+        .join(TrackAiReport, TrackAiReport.catalog_track_id == CatalogTrack.id)
+        .where(CatalogTrack.deezer_id.in_(wanted), TrackAiReport.status.in_(("pending", "confirmed")))
+    ).all()
+    users: dict[int, set[int]] = defaultdict(set)
+    flagged: set[int] = set()
+    for deezer_id, user_id, status in reported:
+        users[deezer_id].add(user_id)
+        if status == "confirmed":
+            flagged.add(deezer_id)
+    flagged.update(deezer_id for deezer_id, listeners in users.items() if len(listeners) >= AI_REPORTS_TO_MARK)
+    flagged.update(db.scalars(
+        select(CatalogTrack.deezer_id)
+        .join(TrackLabel, TrackLabel.catalog_track_id == CatalogTrack.id)
+        .where(CatalogTrack.deezer_id.in_(wanted), TrackLabel.label == "ai")
+    ).all())
+    return {"ids": sorted(flagged)}
 
 
 @router.post("/tracks/{deezer_id}/report-ai")
