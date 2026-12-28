@@ -52,6 +52,7 @@ from .rooms import router as rooms_router
 
 from .public_playlists import router as public_playlists_router
 from .account_library import router as account_library_router
+from .admin import router as admin_router
 Base.metadata.create_all(bind=engine)
 upgrade_catalog_deezer_id()
 app = FastAPI(title=settings.app_name, version="0.3.0")
@@ -61,6 +62,7 @@ app.include_router(recommendations_router)
 app.include_router(rooms_router)
 app.include_router(public_playlists_router)
 app.include_router(account_library_router)
+app.include_router(admin_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list or ["*"],
@@ -79,7 +81,7 @@ _rate_lock = Lock()
 
 @app.middleware("http")
 async def limit_api_requests(request: Request, call_next):
-    if request.url.path.startswith("/api/v1/"):
+    if request.url.path.startswith(("/api/v1/", "/api/v2/admin/")):
         client_ip = request.client.host if request.client else "unknown"
         now = monotonic()
         with _rate_lock:

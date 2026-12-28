@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 43200
     cors_origins: str = "http://localhost:3000"
     downloads_enabled: bool = False
+    admin_token: str = ""
     deezer_api_base_url: str = "https://api.deezer.com"
     lastfm_api_key: str = ""
     lrclib_api_base_url: str = "https://lrclib.net"
