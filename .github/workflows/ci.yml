@@ -2,7 +2,7 @@ name: FlowLy API CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, admin-stats]
   pull_request:
     branches: [main]
 
