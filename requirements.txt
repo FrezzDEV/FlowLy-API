@@ -10,4 +10,6 @@ python-multipart>=0.0.20,<1.0
 
 httpx>=0.28,<1.0
 ytmusicapi>=1.10,<2.0
-firebase-admin>=7.0,<8
+google-auth[requests]>=2.40,<3
+cachecontrol>=0.14,<1
+requests>=2.32,<3

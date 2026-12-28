@@ -7,8 +7,11 @@ import uuid
 import zlib
 from datetime import datetime, timezone
 
-import firebase_admin
-from firebase_admin import auth, exceptions
+import requests
+from cachecontrol import CacheControl
+from google.auth import exceptions
+from google.auth.transport.requests import Request
+from google.oauth2 import id_token
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -18,7 +21,8 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from .db import Base, get_db
 
 router = APIRouter(prefix="/api/v1/public-playlists", tags=["public playlists"])
-firebase = firebase_admin.initialize_app(options={"projectId": "flowly-751a7"}, name="public-playlists")
+PROJECT = "flowly-751a7"
+certificates = Request(session=CacheControl(requests.Session()))
 bearer = HTTPBearer(auto_error=False)
 
 
@@ -26,14 +30,16 @@ def publisher(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)
     if credentials is None:
         raise HTTPException(401, "Sign in to publish")
     try:
-        claims = auth.verify_id_token(credentials.credentials, app=firebase)
-    except (ValueError, auth.InvalidIdTokenError) as exc:
+        claims = id_token.verify_firebase_token(credentials.credentials, certificates, audience=PROJECT)
+    except ValueError as exc:
         raise HTTPException(401, "Invalid Firebase identity") from exc
-    except exceptions.FirebaseError as exc:
+    except exceptions.TransportError as exc:
         raise HTTPException(503, "Identity service unavailable") from exc
+    if claims.get("iss") != f"https://securetoken.google.com/{PROJECT}" or not claims.get("sub"):
+        raise HTTPException(401, "Invalid Firebase identity")
     if claims.get("firebase", {}).get("sign_in_provider") not in ("password", "google.com", "apple.com"):
         raise HTTPException(403, "Account required")
-    return claims["uid"]
+    return claims["sub"]
 
 
 class Publication(Base):
