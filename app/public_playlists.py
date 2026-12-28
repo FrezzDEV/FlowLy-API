@@ -12,7 +12,7 @@ from cachecontrol import CacheControl
 from google.auth import exceptions
 from google.auth.transport.requests import Request
 from google.oauth2 import id_token
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request as ApiRequest
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import DateTime, String, Text, UniqueConstraint, select
@@ -26,7 +26,7 @@ certificates = Request(session=CacheControl(requests.Session()))
 bearer = HTTPBearer(auto_error=False)
 
 
-def publisher(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> str:
+def publisher(request: ApiRequest, credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> str:
     if credentials is None:
         raise HTTPException(401, "Sign in to publish")
     try:
@@ -39,6 +39,8 @@ def publisher(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)
         raise HTTPException(401, "Invalid Firebase identity")
     if claims.get("firebase", {}).get("sign_in_provider") not in ("password", "google.com", "apple.com"):
         raise HTTPException(403, "Account required")
+    name = " ".join(str(claims.get("name") or "").split())
+    request.state.author = name[:64] if name and "@" not in name else ""
     return claims["sub"]
 
 
@@ -55,7 +57,14 @@ class Publication(Base):
     updated: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class Byline(Base):
+    __tablename__ = "public_playlist_bylines"
+    publication_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64))
+
+
 class Snapshot(BaseModel):
+    show_author: bool = False
     payload: str = Field(min_length=1, max_length=32768, pattern="^[a-zA-Z0-9_-]+$")
 
 
@@ -93,13 +102,15 @@ def validate(payload: str):
         raise HTTPException(422, "Invalid playlist") from exc
 
 
-def summary(item: Publication):
-    return {"id": item.id, "title": item.title, "count": item.count, "cover": item.cover}
+def summary(item: Publication, author: str | None):
+    label = author or f"Слушатель {item.id[:5].upper()}"
+    return {"author": label, "id": item.id, "title": item.title, "count": item.count, "cover": item.cover}
 
 
 @router.get("")
 def latest(db: Session = Depends(get_db)):
-    return [summary(p) for p in db.scalars(select(Publication).order_by(Publication.updated.desc()).limit(30))]
+    rows = select(Publication, Byline.name).outerjoin(Byline, Byline.publication_id == Publication.id)
+    return [summary(p, name) for p, name in db.execute(rows.order_by(Publication.updated.desc()).limit(30))]
 
 
 @router.get("/{public_id}")
@@ -107,7 +118,8 @@ def read(public_id: str, db: Session = Depends(get_db)):
     item = db.get(Publication, public_id)
     if not item:
         raise HTTPException(404, "Playlist no longer published")
-    return {**summary(item), "payload": item.payload}
+    byline = db.get(Byline, public_id)
+    return {**summary(item, byline.name if byline else None), "payload": item.payload}
 
 
 def owned(db, uid, local_id):
@@ -115,7 +127,7 @@ def owned(db, uid, local_id):
 
 
 @router.put("/mine/{local_id}")
-def publish(local_id: str, body: Snapshot, uid: str = Depends(publisher), db: Session = Depends(get_db)):
+def publish(request: ApiRequest, local_id: str, body: Snapshot, uid: str = Depends(publisher), db: Session = Depends(get_db)):
     if not re.fullmatch("[a-zA-Z0-9_-]{1,100}", local_id):
         raise HTTPException(422, "Invalid playlist id")
     title, count, cover = validate(body.payload)
@@ -124,19 +136,26 @@ def publish(local_id: str, body: Snapshot, uid: str = Depends(publisher), db: Se
     item.payload = body.payload
     item.updated = datetime.now(timezone.utc)
     db.add(item)
+    db.flush()
+    name = getattr(request.state, "author", "") if body.show_author else ""
+    db.merge(Byline(publication_id=item.id, name=name))
     db.commit()
-    return summary(item)
+    return summary(item, name)
 
 
 @router.delete("/mine/{local_id}", status_code=204)
 def remove(local_id: str, uid: str = Depends(publisher), db: Session = Depends(get_db)):
     item = owned(db, uid, local_id)
     if item:
+        byline = db.get(Byline, item.id)
+        if byline:
+            db.delete(byline)
         db.delete(item)
         db.commit()
 
 
 @router.get("/mine/list")
 def my_publications(uid: str = Depends(publisher), db: Session = Depends(get_db)):
-    query = select(Publication).filter_by(owner=uid).order_by(Publication.updated.desc())
-    return [{**summary(p), "local_id": p.local_id} for p in db.scalars(query)]
+    query = select(Publication, Byline.name).outerjoin(Byline, Byline.publication_id == Publication.id)
+    query = query.where(Publication.owner == uid).order_by(Publication.updated.desc())
+    return [{**summary(p, name), "local_id": p.local_id} for p, name in db.execute(query)]

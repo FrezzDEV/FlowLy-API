@@ -27,6 +27,10 @@ def test_publication(verify):
     item = client.put(mine, headers=headers, json=snapshot()).json()
     assert item["title"] == "Тест" and "owner" not in item
     assert client.put(mine, headers=headers, json=snapshot()).json() == item
+    assert item["author"].startswith("Слушатель ")
+    verify.return_value.update(name="Автор", email="private@example.com")
+    item = client.put(mine, headers=headers, json={**snapshot(), "show_author": True}).json()
+    assert item["author"] == "Автор" and "private@example.com" not in str(item)
     assert item in client.get(url).json()
     assert client.get(url + "/mine/list", headers=headers).json() == [{**item, "local_id": "123"}]
     path = url + "/" + item["id"]
