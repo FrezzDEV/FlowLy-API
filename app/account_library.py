@@ -1,0 +1,77 @@
+"""Private library changes. The Firebase identity determines the only accessible row."""
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import JSON, String
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm.exc import StaleDataError
+from .db import Base, get_db
+from .public_playlists import publisher
+
+router = APIRouter(prefix="/api/v1/me/library", tags=["library"])
+
+
+class Library(Base):
+    __tablename__ = "firebase_libraries"
+    uid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    revision: Mapped[int] = mapped_column()
+    contents: Mapped[dict] = mapped_column(JSON)
+    __mapper_args__ = {"version_id_col": revision}
+
+
+class Track(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_max_length=2048)
+    title: str = Field(min_length=1)
+    artist: str = Field(min_length=1)
+    album: str = ""
+    duration: int = 0
+    deezerId: int | None = None
+    videoId: str | None = None
+    imageUrl: str | None = None
+    artistImageUrl: str | None = None
+    deezerArtistId: int | None = None
+    deezerAlbumId: int | None = None
+    albumTrackCount: int | None = None
+
+
+class Changes(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    favorites: dict[str, Track] = Field(default_factory=dict, max_length=10000)
+    removed: list[str] = Field(default_factory=list, max_length=10000)
+    artists: list[str] = Field(default_factory=list, max_length=1000)
+    unfollowed: list[str] = Field(default_factory=list, max_length=1000)
+    recent: dict[str, Track] = Field(default_factory=dict, max_length=20)
+
+
+@router.post("/sync")
+def sync(changes: Changes, response: Response, uid: str = Depends(publisher), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    for _ in range(3):
+        row = db.get(Library, uid)
+        old = row.contents if row else {}
+        removed = set(changes.removed)
+        tracks = {k: v for k, v in old.get("favorites", {}).items() if k not in removed}
+        tracks.update({k: v.model_dump(exclude_none=True) for k, v in changes.favorites.items()})
+        excluded = {s.casefold() for s in changes.unfollowed}
+        artists = {s.casefold(): s for s in old.get("artists", []) if s.casefold() not in excluded}
+        artists.update({s.casefold(): s for s in changes.artists})
+        recent = {k: v.model_dump(exclude_none=True) for k, v in changes.recent.items()}
+        for k, v in old.get("recent", {}).items():
+            if len(recent) >= 20:
+                break
+            recent.setdefault(k, v)
+        result = {"favorites": tracks, "artists": list(artists.values()), "recent": recent}
+        if len(tracks) > 10000 or len(artists) > 1000:
+            raise HTTPException(422, "Library limit reached")
+        if not changes.model_fields_set or (old == result and not changes.recent):
+            return result
+        if not row:
+            row = Library(uid=uid)
+            db.add(row)
+        row.contents = result
+        try:
+            db.commit()
+            return result
+        except (IntegrityError, StaleDataError):
+            db.rollback()
+    raise HTTPException(409, "Retry sync")
