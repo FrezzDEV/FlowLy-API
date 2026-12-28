@@ -1,12 +1,14 @@
 """Private library changes. The Firebase identity determines the only accessible row."""
-from fastapi import APIRouter, Depends, HTTPException, Response
+from time import time
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, String
+from sqlalchemy import JSON, String, delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 from sqlalchemy.orm.exc import StaleDataError
 from .db import Base, get_db
-from .public_playlists import publisher
+from .public_playlists import Byline, Publication, publisher
 
 router = APIRouter(prefix="/api/v1/me/library", tags=["library"])
 
@@ -40,6 +42,7 @@ class Changes(BaseModel):
     removed: list[str] = Field(default_factory=list, max_length=10000)
     artists: list[str] = Field(default_factory=list, max_length=1000)
     unfollowed: list[str] = Field(default_factory=list, max_length=1000)
+    clear_recent: bool = False
     recent: dict[str, Track] = Field(default_factory=dict, max_length=20)
 
 
@@ -56,7 +59,7 @@ def sync(changes: Changes, response: Response, uid: str = Depends(publisher), db
         artists = {s.casefold(): s for s in old.get("artists", []) if s.casefold() not in excluded}
         artists.update({s.casefold(): s for s in changes.artists})
         recent = {k: v.model_dump(exclude_none=True) for k, v in changes.recent.items()}
-        for k, v in old.get("recent", {}).items():
+        for k, v in ({} if changes.clear_recent else old.get("recent", {})).items():
             if len(recent) >= 20:
                 break
             recent.setdefault(k, v)
@@ -75,3 +78,16 @@ def sync(changes: Changes, response: Response, uid: str = Depends(publisher), db
         except (IntegrityError, StaleDataError):
             db.rollback()
     raise HTTPException(409, "Retry sync")
+
+
+@router.delete("/account-data", status_code=204)
+def erase_account_data(request: Request, uid: str = Depends(publisher), db: Session = Depends(get_db)):
+    """Purge only the caller's FlowLy data after interactive Firebase reauthentication."""
+    signed_in = getattr(request.state, "auth_time", None)
+    if type(signed_in) is not int or not -60 <= time() - signed_in <= 300:
+        raise HTTPException(403, "Recent sign-in required")
+    ids = select(Publication.id).where(Publication.owner == uid)
+    db.execute(delete(Byline).where(Byline.publication_id.in_(ids)))
+    db.execute(delete(Publication).where(Publication.owner == uid))
+    db.execute(delete(Library).where(Library.uid == uid))
+    db.commit()

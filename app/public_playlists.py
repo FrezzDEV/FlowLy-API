@@ -40,6 +40,7 @@ def publisher(request: ApiRequest, credentials: HTTPAuthorizationCredentials | N
     if claims.get("firebase", {}).get("sign_in_provider") not in ("password", "google.com", "apple.com"):
         raise HTTPException(403, "Account required")
     name = " ".join(str(claims.get("name") or "").split())
+    request.state.auth_time = claims.get("auth_time")
     request.state.author = name[:64] if name and "@" not in name else ""
     return claims["sub"]
 
