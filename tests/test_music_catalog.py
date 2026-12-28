@@ -21,6 +21,7 @@ def test_catalog_search_accepts_pagination_offset(monkeypatch):
         return {"data": []}
 
     monkeypatch.setattr(music_catalog, "_get_deezer", fake_deezer)
+    monkeypatch.setattr(music_catalog, "_youtube_search", lambda query, limit: [])
     response = client.get("/api/v1/search?q=flowly&limit=25&index=50")
     assert response.status_code == 200
     assert seen["index"] == 50

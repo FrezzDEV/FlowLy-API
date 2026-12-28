@@ -1,0 +1,136 @@
+"""Public snapshots. Firebase identities remain private to their owners."""
+import base64
+import binascii
+import json
+import re
+import uuid
+import zlib
+from datetime import datetime, timezone
+
+import firebase_admin
+from firebase_admin import auth, exceptions
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+from sqlalchemy import DateTime, String, Text, UniqueConstraint, select
+from sqlalchemy.orm import Mapped, Session, mapped_column
+
+from .db import Base, get_db
+
+router = APIRouter(prefix="/api/v1/public-playlists", tags=["public playlists"])
+firebase = firebase_admin.initialize_app(options={"projectId": "flowly-751a7"}, name="public-playlists")
+bearer = HTTPBearer(auto_error=False)
+
+
+def publisher(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> str:
+    if credentials is None:
+        raise HTTPException(401, "Sign in to publish")
+    try:
+        claims = auth.verify_id_token(credentials.credentials, app=firebase)
+    except (ValueError, auth.InvalidIdTokenError) as exc:
+        raise HTTPException(401, "Invalid Firebase identity") from exc
+    except exceptions.FirebaseError as exc:
+        raise HTTPException(503, "Identity service unavailable") from exc
+    if claims.get("firebase", {}).get("sign_in_provider") not in ("password", "google.com", "apple.com"):
+        raise HTTPException(403, "Account required")
+    return claims["uid"]
+
+
+class Publication(Base):
+    __tablename__ = "public_playlists"
+    __table_args__ = (UniqueConstraint("owner", "local_id"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: uuid.uuid4().hex)
+    owner: Mapped[str] = mapped_column(String(128))
+    local_id: Mapped[str] = mapped_column(String(100))
+    title: Mapped[str] = mapped_column(String(512))
+    count: Mapped[int]
+    cover: Mapped[str | None] = mapped_column(String(32))
+    payload: Mapped[str] = mapped_column(Text)
+    updated: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class Snapshot(BaseModel):
+    payload: str = Field(min_length=1, max_length=32768, pattern="^[a-zA-Z0-9_-]+$")
+
+
+def validate(payload: str):
+    def label(value):
+        return isinstance(value, str) and 0 < len(value.strip()) <= len(value) <= 512
+
+    try:
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(base64.urlsafe_b64decode(payload + "==="), 262145)
+        if not decoder.eof or decoder.unused_data or len(raw) > 262144:
+            raise ValueError
+        data = json.loads(raw.decode("utf8"))
+        if not isinstance(data, list) or len(data) != 3 or data[0] != 1 or not label(data[1]):
+            raise ValueError
+        rows = data[2]
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 500:
+            raise ValueError
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 6:
+                raise ValueError
+            title, artist, seconds, catalog, video, cover = row
+            if not label(title) or not label(artist) or type(seconds) is not int or not 0 <= seconds <= 86400:
+                raise ValueError
+            if catalog is not None and (type(catalog) is not int or not 0 < catalog < 2**63):
+                raise ValueError
+            if video is not None and not re.fullmatch("[a-zA-Z0-9_-]{11}", video):
+                raise ValueError
+            if cover is not None and not re.fullmatch("[a-fA-F0-9]{32}", cover):
+                raise ValueError
+            if video is None and catalog is None:
+                raise ValueError
+        return data[1].strip(), len(rows), next((r[5] for r in rows if r[5]), None)
+    except (ValueError, TypeError, RecursionError, binascii.Error, zlib.error) as exc:
+        raise HTTPException(422, "Invalid playlist") from exc
+
+
+def summary(item: Publication):
+    return {"id": item.id, "title": item.title, "count": item.count, "cover": item.cover}
+
+
+@router.get("")
+def latest(db: Session = Depends(get_db)):
+    return [summary(p) for p in db.scalars(select(Publication).order_by(Publication.updated.desc()).limit(30))]
+
+
+@router.get("/{public_id}")
+def read(public_id: str, db: Session = Depends(get_db)):
+    item = db.get(Publication, public_id)
+    if not item:
+        raise HTTPException(404, "Playlist no longer published")
+    return {**summary(item), "payload": item.payload}
+
+
+def owned(db, uid, local_id):
+    return db.scalar(select(Publication).filter_by(owner=uid, local_id=local_id))
+
+
+@router.put("/mine/{local_id}")
+def publish(local_id: str, body: Snapshot, uid: str = Depends(publisher), db: Session = Depends(get_db)):
+    if not re.fullmatch("[a-zA-Z0-9_-]{1,100}", local_id):
+        raise HTTPException(422, "Invalid playlist id")
+    title, count, cover = validate(body.payload)
+    item = owned(db, uid, local_id) or Publication(owner=uid, local_id=local_id)
+    item.title, item.count, item.cover = title, count, cover
+    item.payload = body.payload
+    item.updated = datetime.now(timezone.utc)
+    db.add(item)
+    db.commit()
+    return summary(item)
+
+
+@router.delete("/mine/{local_id}", status_code=204)
+def remove(local_id: str, uid: str = Depends(publisher), db: Session = Depends(get_db)):
+    item = owned(db, uid, local_id)
+    if item:
+        db.delete(item)
+        db.commit()
+
+
+@router.get("/mine/list")
+def my_publications(uid: str = Depends(publisher), db: Session = Depends(get_db)):
+    query = select(Publication).filter_by(owner=uid).order_by(Publication.updated.desc())
+    return [{**summary(p), "local_id": p.local_id} for p in db.scalars(query)]
