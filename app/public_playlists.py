@@ -16,6 +16,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request as ApiRequest
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import DateTime, String, Text, UniqueConstraint, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .db import Base, get_db
@@ -132,16 +134,22 @@ def publish(request: ApiRequest, local_id: str, body: Snapshot, uid: str = Depen
     if not re.fullmatch("[a-zA-Z0-9_-]{1,100}", local_id):
         raise HTTPException(422, "Invalid playlist id")
     title, count, cover = validate(body.payload)
-    item = owned(db, uid, local_id) or Publication(owner=uid, local_id=local_id)
-    item.title, item.count, item.cover = title, count, cover
-    item.payload = body.payload
-    item.updated = datetime.now(timezone.utc)
-    db.add(item)
-    db.flush()
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    values = dict(title=title, count=count, cover=cover, payload=body.payload, updated=datetime.now(timezone.utc))
+    # Concurrent first publications must return the same permanent link.
+    query = insert(Publication).values(owner=uid, local_id=local_id, **values)
+    db.execute(query.on_conflict_do_update(
+        index_elements=[Publication.owner, Publication.local_id], set_=values,
+    ))
+    item = db.scalar(select(Publication).filter_by(owner=uid, local_id=local_id)
+                     .execution_options(populate_existing=True))
     name = getattr(request.state, "author", "") if body.show_author else ""
-    db.merge(Byline(publication_id=item.id, name=name))
+    db.execute(insert(Byline).values(publication_id=item.id, name=name).on_conflict_do_update(
+        index_elements=[Byline.publication_id], set_={"name": name},
+    ))
+    result = summary(item, name)
     db.commit()
-    return summary(item, name)
+    return result
 
 
 @router.delete("/mine/{local_id}", status_code=204)

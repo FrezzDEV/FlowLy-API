@@ -6,6 +6,34 @@ client = TestClient(app)
 url = "/api/v1/me/library/sync"
 
 
+def test_repeat_order_and_history_clear_across_devices(monkeypatch):
+    from uuid import uuid4
+
+    uid = uuid4().hex
+    monkeypatch.setitem(app.dependency_overrides, publisher, lambda: uid)
+    epoch = "X-FlowLy-Recent-Epoch"
+
+    def plays(keys):
+        return {"recent": {k: {"title": k, "artist": "Demo"} for k in keys}}
+
+    first = client.post(url, json=plays("AB"))
+    assert first.headers[epoch] == "0"
+    client.post(url, json=plays("BA"))
+    assert list(client.post(url, json={}).json()["recent"]) == ["B", "A"]
+    cleared = client.post(url, json={**plays("BA"), "clear_recent": True})
+    assert cleared.json()["recent"] == {}
+    assert cleared.headers[epoch] == "1"
+    stale = client.post(url, json=plays("CBA"), headers={epoch: "0"})
+    assert stale.status_code == 409 and stale.headers[epoch] == "1"
+    assert client.post(url, json={}).json()["recent"] == {}
+    result = client.post(url, json=plays("C"), headers={epoch: "1"})
+    assert list(result.json()["recent"]) == ["C"]
+    legacy = client.post(url, json=plays("DCBA"))
+    assert list(legacy.json()["recent"]) == ["D", "C"]
+    # A deliberate replay of a cleared track must still work.
+    assert list(client.post(url, json=plays("A"), headers={epoch: "1"}).json()["recent"]) == ["A", "D", "C"]
+
+
 def test_library():
     assert client.post(url, json={}).status_code == 401
     app.dependency_overrides[publisher] = lambda: "one"

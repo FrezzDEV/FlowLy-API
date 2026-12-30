@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, delete, func, select
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -104,8 +104,16 @@ class StateIn(BaseModel):
         return [_checked_track(item) for item in value]
 
 
-def _room(code: str, db: Session) -> Room:
-    room = db.scalar(select(Room).where(Room.code == code.strip().upper()))
+def _room(code: str, db: Session, *, reserve: bool = False) -> Room:
+    key = Room.code == code.strip().upper()
+    query = select(Room).where(key)
+    if reserve:
+        # Capacity check and insertion must share a lock until commit.
+        if db.get_bind().dialect.name == "sqlite":
+            db.execute(update(Room).where(key).values(active_at=Room.active_at))
+        else:
+            query = query.with_for_update()
+    room = db.scalar(query)
     if room is None or datetime.utcnow() - room.active_at > ROOM_LIFETIME:
         raise HTTPException(404, "Room not found")
     return room
@@ -126,20 +134,33 @@ def _snapshot(room: Room, user: User, db: Session) -> dict:
     if is_host:
         rows = db.scalars(select(RoomRequest).where(RoomRequest.room_id == room.id).order_by(RoomRequest.id)).all()
         requests = [{"id": row.id, "by": row.name, "track": json.loads(row.track_json)} for row in rows]
+    track = json.loads(room.track_json) if room.track_json else None
+    age = max(0, int((now - room.state_at).total_seconds() * 1000))
+    position = room.position_ms
+    playing = room.playing and track is not None
+    live = now - room.active_at <= MEMBER_TIMEOUT
+    if playing and not live:
+        # Freeze at a bounded position until the host publishes again.
+        position += min(age, int(MEMBER_TIMEOUT.total_seconds() * 1000))
+        playing = False
+    duration = (track or {}).get("duration")
+    if type(duration) is int and duration > 0 and position + (age if playing else 0) >= duration * 1000:
+        position, playing = duration * 1000, False
     return {
         "code": room.code,
         "is_host": is_host,
+        "host_online": live,
         "members": [
             {"name": item.name, "host": item.user_id == room.host_id}
             for item in members
             if now - item.seen_at <= MEMBER_TIMEOUT or item.user_id == room.host_id
         ],
-        "track": json.loads(room.track_json) if room.track_json else None,
+        "track": track,
         "upcoming": json.loads(room.upcoming_json),
-        "position_ms": room.position_ms,
-        "playing": room.playing,
+        "position_ms": position,
+        "playing": playing,
         # Age is computed here, so phones with wrong clocks still line up.
-        "age_ms": max(0, int((now - room.state_at).total_seconds() * 1000)),
+        "age_ms": age,
         "requests": requests,
     }
 
@@ -173,9 +194,14 @@ def create_room(data: MemberIn, user: User = Depends(current_user), db: Session 
 
 @router.post("/{code}/join")
 def join_room(code: str, data: MemberIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    room = _room(code, db)
+    room = _room(code, db, reserve=True)
     member = db.scalar(select(RoomMember).where(RoomMember.room_id == room.id, RoomMember.user_id == user.id))
     if member is None:
+        db.execute(delete(RoomMember).where(
+            RoomMember.room_id == room.id,
+            RoomMember.user_id != room.host_id,
+            RoomMember.seen_at < datetime.utcnow() - MEMBER_TIMEOUT,
+        ))
         count = db.scalar(select(func.count()).select_from(RoomMember).where(RoomMember.room_id == room.id))
         if count >= MAX_MEMBERS:
             raise HTTPException(409, "Room is full")
@@ -215,7 +241,7 @@ def publish_state(code: str, data: StateIn, user: User = Depends(current_user), 
 
 @router.post("/{code}/requests", status_code=201)
 def request_track(code: str, data: TrackIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    room = _room(code, db)
+    room = _room(code, db, reserve=True)
     member = _member(room, user, db)
     count = db.scalar(select(func.count()).select_from(RoomRequest).where(RoomRequest.room_id == room.id))
     if count >= MAX_INBOX:

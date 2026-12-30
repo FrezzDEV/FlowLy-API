@@ -1,7 +1,9 @@
 """Private library changes. The Firebase identity determines the only accessible row."""
 from time import time
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import JSON, String, delete, select
 from sqlalchemy.exc import IntegrityError
@@ -46,32 +48,58 @@ class Changes(BaseModel):
     recent: dict[str, Track] = Field(default_factory=dict, max_length=20)
 
 
+RECENT_EPOCH = "X-FlowLy-Recent-Epoch"
+
+
 @router.post("/sync")
-def sync(changes: Changes, response: Response, uid: str = Depends(publisher), db: Session = Depends(get_db)):
+def sync(changes: Changes, response: Response, uid: str = Depends(publisher), db: Session = Depends(get_db),
+         recent_epoch: Annotated[int | None, Header(alias=RECENT_EPOCH, ge=0)] = None):
     response.headers["Cache-Control"] = "private, no-store"
     for _ in range(3):
         row = db.get(Library, uid)
         old = row.contents if row else {}
+        epoch = old.get("recent_epoch", 0)
+        if changes.clear_recent:
+            epoch += 1
+        elif changes.recent and recent_epoch is not None and recent_epoch != epoch:
+            # Do not merge an obsolete snapshot. The phone can retry with just
+            # the plays added since its last acknowledgement.
+            raise HTTPException(409, "Recent history was cleared",
+                                headers={RECENT_EPOCH: str(epoch), "Cache-Control": "private, no-store"})
+        response.headers[RECENT_EPOCH] = str(epoch)
         removed = set(changes.removed)
         tracks = {k: v for k, v in old.get("favorites", {}).items() if k not in removed}
         tracks.update({k: v.model_dump(exclude_none=True) for k, v in changes.favorites.items()})
         excluded = {s.casefold() for s in changes.unfollowed}
         artists = {s.casefold(): s for s in old.get("artists", []) if s.casefold() not in excluded}
         artists.update({s.casefold(): s for s in changes.artists})
-        recent = {k: v.model_dump(exclude_none=True) for k, v in changes.recent.items()}
-        for k, v in ({} if changes.clear_recent else old.get("recent", {})).items():
+        recent = {}
+        # An explicit clear takes precedence over any bundled stale snapshot.
+        incoming = {} if changes.clear_recent else changes.recent
+        for k, v in incoming.items():
+            recent[k] = v.model_dump(exclude_none=True)
+            # Older phones report the whole history on each play. Only the
+            # newest item represents the action prompting that upload.
+            if epoch and recent_epoch is None:
+                break
+        saved = {} if changes.clear_recent else old.get("recent", {})
+        for k in old.get("recent_order", saved):
             if len(recent) >= 20:
                 break
-            recent.setdefault(k, v)
+            if k in saved:
+                recent.setdefault(k, saved[k])
         result = {"favorites": tracks, "artists": list(artists.values()), "recent": recent}
         if len(tracks) > 10000 or len(artists) > 1000:
             raise HTTPException(422, "Library limit reached")
-        if not changes.model_fields_set or (old == result and not changes.recent):
+        # JSON object equality ignores member order. An explicit list makes
+        # repeat plays visible to SQLAlchemy and survives key reordering.
+        contents = {**result, "recent_order": list(recent), "recent_epoch": epoch}
+        if not changes.model_fields_set or old == contents:
             return result
         if not row:
             row = Library(uid=uid)
             db.add(row)
-        row.contents = result
+        row.contents = contents
         try:
             db.commit()
             return result

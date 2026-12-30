@@ -8,7 +8,9 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,7 +18,7 @@ from .auth import create_access_token, current_user, hash_password
 from .db import get_db
 from .models import AnonymousDevice, User, UserEvent, UserFilterSettings, UserTasteProfile, UserDiscoveryPreferences
 from .music_models import CatalogTrack, RecommendationCache, TrackAiReport, TrackLabel
-from .music_catalog import _cache_track, _cache_tracks, _get_deezer, _get_track, _public_track, track_similar
+from .music_catalog import _cache_tracks, _get_deezer, _get_track, _public_track, track_similar
 
 router = APIRouter(prefix="/api/v1", tags=["recommendations and identity"])
 
@@ -107,9 +109,14 @@ AI_REPORTS_TO_MARK = 3
 
 @router.get("/tracks/ai-flags")
 def ai_flags(ids: str = Query(min_length=1, max_length=1000), db: Session = Depends(get_db)):
-    wanted = [int(part) for part in ids.split(",")[:50] if part.strip().isdigit() and len(part.strip()) <= 18]
+    wanted = [int(part) for part in ids.split(",")[:50]
+              if re.fullmatch(r"[0-9]{1,19}", part.strip()) and int(part) <= 2**63 - 1]
+    return {"ids": sorted(_ai_ids(wanted, db))}
+
+
+def _ai_ids(wanted: list[int], db: Session) -> set[int]:
     if not wanted:
-        return {"ids": []}
+        return set()
     reported = db.execute(
         select(CatalogTrack.deezer_id, TrackAiReport.user_id, TrackAiReport.status)
         .join(TrackAiReport, TrackAiReport.catalog_track_id == CatalogTrack.id)
@@ -127,7 +134,7 @@ def ai_flags(ids: str = Query(min_length=1, max_length=1000), db: Session = Depe
         .join(TrackLabel, TrackLabel.catalog_track_id == CatalogTrack.id)
         .where(CatalogTrack.deezer_id.in_(wanted), TrackLabel.label == "ai")
     ).all())
-    return {"ids": sorted(flagged)}
+    return flagged
 
 
 @router.post("/tracks/{deezer_id}/report-ai")
@@ -142,6 +149,7 @@ def report_ai_track(deezer_id: int, data: AiReportIn, user: User = Depends(curre
 
 
 EVENT_TYPES = {"play", "complete", "skip", "like", "unlike", "repeat", "playlist_add", "dislike"}
+REACTIONS = {"like", "unlike", "dislike"}
 EVENT_WEIGHTS = {
     "play": 0.10, "complete": 1.20, "skip": -0.60, "like": 3.00,
     "unlike": -1.50, "repeat": 0.70, "playlist_add": 1.50, "dislike": -3.00,
@@ -173,7 +181,7 @@ class AnonymousMergeIn(BaseModel):
 
 class EventIn(BaseModel):
     event_id: str = Field(min_length=36, max_length=36)
-    deezer_id: int = Field(gt=0)
+    deezer_id: int = Field(gt=0, le=2**63 - 1)
     event_type: str
     source: str | None = Field(default=None, max_length=32)
     played_ms: int = Field(default=0, ge=0, le=86400000)
@@ -296,51 +304,68 @@ def ingest_events(data: EventBatchIn, user: User = Depends(current_user), db: Se
     missing_tracks = []
     unknown_event_ids = []
     processed_event_ids = []
+    # Validate the entire request before any writes. A catalog miss must not
+    # implicitly commit part of a batch that is going to be rejected.
+    validated = []
     for event in data.events:
         if event.event_type not in EVENT_TYPES:
             raise HTTPException(422, f"Unsupported event_type: {event.event_type}")
         try:
-            event_uuid = str(uuid.UUID(event.event_id))
+            validated.append((str(uuid.UUID(event.event_id)), event))
         except ValueError as exc:
             raise HTTPException(422, "event_id must be a UUID") from exc
-        if db.scalar(select(UserEvent.id).where(UserEvent.event_key == event_uuid)):
+
+    seen = set(db.scalars(select(UserEvent.event_key).where(
+        UserEvent.event_key.in_([key for key, _ in validated])
+    )))
+    known_tracks = {track.deezer_id: track for track in db.scalars(
+        select(CatalogTrack).where(CatalogTrack.deezer_id.in_([event.deezer_id for _, event in validated]))
+    )}
+    rows = []
+    for event_uuid, event in validated:
+        if event_uuid in seen:
             duplicates += 1
             processed_event_ids.append(event_uuid)
             continue
-        track = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == event.deezer_id))
-        if track is None:
-            try:
-                track = _get_track(event.deezer_id, db)
-            except HTTPException:
-                missing_tracks.append(event.deezer_id)
-                unknown_event_ids.append(event_uuid)
-                continue
+        try:
+            if event.deezer_id not in known_tracks:
+                known_tracks[event.deezer_id] = _get_track(event.deezer_id, db, commit=False)
+            track = known_tracks[event.deezer_id]
+        except HTTPException:
+            missing_tracks.append(event.deezer_id)
+            unknown_event_ids.append(event_uuid)
+            continue
         occurred_at = event.occurred_at or datetime.utcnow()
         if occurred_at.tzinfo is not None:
             occurred_at = occurred_at.astimezone(timezone.utc).replace(tzinfo=None)
-        # Reject implausible client timestamps rather than poisoning time-decayed taste weights.
         now = datetime.utcnow()
         if occurred_at < now - timedelta(days=90) or occurred_at > now + timedelta(minutes=10):
             occurred_at = now
-        db.add(UserEvent(
-            event_key=event_uuid,
-            user_id=user.id,
-            catalog_track_id=track.id,
-            event_type=event.event_type,
-            source=event.source,
-            played_ms=event.played_ms,
-            duration_ms=event.duration_ms,
-            created_at=occurred_at,
+        rows.append(dict(
+            event_key=event_uuid, user_id=user.id, catalog_track_id=track.id,
+            event_type=event.event_type, source=event.source, played_ms=event.played_ms,
+            duration_ms=event.duration_ms, created_at=occurred_at,
         ))
-        accepted += 1
+        seen.add(event_uuid)
         processed_event_ids.append(event_uuid)
-    db.commit()
-    artists, genres, _ = _taste(user.id, db)
-    profile = _get_or_create_user_row(UserTasteProfile, user.id, db)
-    profile.artist_weights_json = json.dumps(artists, ensure_ascii=False)
-    profile.genre_weights_json = json.dumps(genres, ensure_ascii=False)
-    profile.updated_at = datetime.utcnow()
-    db.commit()
+    if rows:
+        # Process concurrent retries without per-row savepoints. Build the profile
+        # inside the same transaction so a failed calculation rolls back the batch.
+        insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+        statement = insert(UserEvent).values(rows).on_conflict_do_nothing(
+            index_elements=[UserEvent.event_key]
+        ).returning(UserEvent.id)
+        accepted = len(db.scalars(statement).all())
+        duplicates += len(rows) - accepted
+        artists, genres, _ = _taste(user.id, db)
+        weights = dict(
+            artist_weights_json=json.dumps(artists, ensure_ascii=False),
+            genre_weights_json=json.dumps(genres, ensure_ascii=False),
+            updated_at=datetime.utcnow(),
+        )
+        db.execute(insert(UserTasteProfile).values(user_id=user.id, **weights)
+                   .on_conflict_do_update(index_elements=[UserTasteProfile.user_id], set_=weights))
+        db.commit()
     return {"accepted": accepted, "duplicates": duplicates, "unknown_tracks": missing_tracks, "unknown_event_ids": unknown_event_ids, "processed_event_ids": processed_event_ids}
 
 
@@ -358,7 +383,7 @@ def _event_signal(event: UserEvent) -> float:
 def _taste(user_id: int, db: Session) -> tuple[dict[str, float], dict[str, float], list[UserEvent]]:
     events = db.scalars(
         select(UserEvent).where(UserEvent.user_id == user_id)
-        .order_by(UserEvent.created_at.desc()).limit(500)
+        .order_by(UserEvent.created_at.desc(), UserEvent.id.desc()).limit(500)
     ).all()
     tracks = {track.id: track for track in db.scalars(
         select(CatalogTrack).where(CatalogTrack.id.in_({e.catalog_track_id for e in events}))
@@ -371,7 +396,12 @@ def _taste(user_id: int, db: Session) -> tuple[dict[str, float], dict[str, float
     artists: dict[str, float] = defaultdict(float)
     genres: dict[str, float] = defaultdict(float)
     now = datetime.utcnow()
+    reacted = set()
     for event in events:
+        if event.event_type in REACTIONS:
+            if event.catalog_track_id in reacted:
+                continue
+            reacted.add(event.catalog_track_id)
         track = tracks.get(event.catalog_track_id)
         if track is None:
             continue
@@ -423,13 +453,19 @@ def _passes_filters(track: dict, filters: UserFilterSettings, seen_isrc: set[str
     if filters.hide_remixes and re.search(r"\b(remix|remixed|rework|bootleg)\b", metadata): return False
     if filters.hide_covers and re.search(r"\b(cover|tribute)\b", metadata): return False
     if filters.hide_parodies and re.search(r"\b(parody|parod(y|ies))\b", metadata): return False
-    if filters.hide_ai and re.search(r"\b(ai generated|made with ai|suno|udio)\b", metadata): return False
+    if filters.hide_ai and re.search(TAG_PATTERNS["ai"], metadata): return False
     if not filters.allow_live and re.search(r"\b(live|concert)\b", metadata): return False
     if not filters.allow_acoustic and re.search(r"\b(acoustic|unplugged)\b", metadata): return False
     if not filters.allow_clean and re.search(r"\b(clean version|radio edit)\b", metadata): return False
     raw = track.get("metadata") if isinstance(track.get("metadata"), dict) else {}
-    if filters.hide_ai and raw.get("is_ai_generated") is True: return False
+    excluded = getattr(filters, "excluded_tags", set())
+    if (filters.hide_ai or "ai" in excluded) and raw.get("is_ai_generated") is True: return False
     version = str(raw.get("version_type") or "").casefold()
+    if version in excluded: return False
+    if not filters.allow_studio and version == "studio": return False
+    if not filters.allow_clean and version == "clean": return False
+    if not filters.allow_live and version == "live": return False
+    if not filters.allow_acoustic and version == "acoustic": return False
     if filters.hide_remixes and version == "remix": return False
     if filters.hide_covers and version == "cover": return False
     if filters.hide_parodies and version == "parody": return False
@@ -485,6 +521,35 @@ def _regional_match_score(track: dict, language: str, regional_candidate: bool) 
     return 0.0
 
 
+def _apply_exclusions(candidates: dict[int, dict], filters: UserFilterSettings,
+                      user_id: int, db: Session) -> set[int]:
+    """Drop blocked tracks before either radio pass. Only active likes bypass recency."""
+    if not candidates:
+        return set()
+    ids = list(candidates)
+    if filters.hide_ai or "ai" in getattr(filters, "excluded_tags", set()):
+        for key in _ai_ids(ids, db):
+            candidates.pop(key, None)
+    reactions = (
+        select(CatalogTrack.deezer_id, UserEvent.event_type,
+               func.row_number().over(
+                   partition_by=UserEvent.catalog_track_id,
+                   order_by=(UserEvent.created_at.desc(), UserEvent.id.desc()),
+               ).label("position"))
+        .join(UserEvent, UserEvent.catalog_track_id == CatalogTrack.id)
+        .where(UserEvent.user_id == user_id, CatalogTrack.deezer_id.in_(ids),
+               UserEvent.event_type.in_(REACTIONS))
+        .subquery()
+    )
+    latest = dict(db.execute(
+        select(reactions.c.deezer_id, reactions.c.event_type).where(reactions.c.position == 1)
+    ).all())
+    for key, reaction in latest.items():
+        if reaction == "dislike":
+            candidates.pop(key, None)
+    return {key for key, reaction in latest.items() if reaction == "like"}
+
+
 def _candidate_pool(
     user: User,
     db: Session,
@@ -493,14 +558,21 @@ def _candidate_pool(
 ) -> tuple[list[dict], dict]:
     artists, genres, events = _taste(user.id, db)
     seeds = []
+    latest = {}
     for event in events:
+        if event.event_type in REACTIONS:
+            latest.setdefault(event.catalog_track_id, event.event_type)
+    for event in events:
+        current = latest.get(event.catalog_track_id)
+        if current == "dislike" or (event.event_type == "like" and current != "like"):
+            continue
         if event.event_type in {"like", "complete", "repeat", "playlist_add", "play"}:
             if event.catalog_track_id not in seeds:
                 seeds.append(event.catalog_track_id)
         if len(seeds) >= 2:
             break
     seed_tracks = db.scalars(
-        select(CatalogTrack).where(CatalogTrack.id.in_(seeds))
+        select(CatalogTrack).where(CatalogTrack.id.in_(seeds)).order_by(CatalogTrack.id)
     ).all() if seeds else []
 
     candidates: dict[int, dict] = {}
@@ -599,13 +671,6 @@ def _candidate_pool(
         except Exception:
             pass
 
-    artists, genres, events = _taste(user.id, db)
-    profile = _get_or_create_user_row(UserTasteProfile, user.id, db)
-    profile.artist_weights_json = json.dumps(artists, ensure_ascii=False)
-    profile.genre_weights_json = json.dumps(genres, ensure_ascii=False)
-    profile.updated_at = datetime.utcnow()
-    db.commit()
-
     recent_ids = {event.catalog_track_id for event in events[:40]}
     recent_deezer_ids = {
         row.deezer_id
@@ -613,15 +678,8 @@ def _candidate_pool(
             select(CatalogTrack).where(CatalogTrack.id.in_(recent_ids))
         ).all()
     } if recent_ids else set()
-    liked_deezer_ids = {
-        row.deezer_id
-        for row in db.scalars(
-            select(CatalogTrack)
-            .join(UserEvent, UserEvent.catalog_track_id == CatalogTrack.id)
-            .where(UserEvent.user_id == user.id, UserEvent.event_type == "like")
-        ).all()
-    }
     filters = _get_user_filters(user.id, db)
+    liked_deezer_ids = _apply_exclusions(candidates, filters, user.id, db)
     seen_isrc: set[str] = set()
     ranked = []
     for item in candidates.values():
@@ -678,7 +736,7 @@ def _candidate_pool(
     ranked.sort(key=lambda pair: pair[0], reverse=True)
     output = []
     remaining = [item for _, item in ranked]
-    while remaining and len(output) < max(limit * 4, limit):
+    while remaining:
         chosen_index = next(
             (
                 index for index, item in enumerate(remaining)
@@ -690,12 +748,11 @@ def _candidate_pool(
         )
         output.append(remaining.pop(chosen_index))
 
-    personalized = (bool(events) and bool(seed_tracks) and bool(seed_candidate_ids)) or (bool(preferred_names) and bool(seed_candidate_ids))
     return output, {
         "seed_count": len(seed_tracks),
         "seed_failures": seed_failures,
         "candidate_count": len(candidates),
-        "personalized": personalized,
+        "personalized_ids": seed_candidate_ids,
     }
 
 
@@ -707,10 +764,15 @@ def recommendation_feed(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    pool, diagnostics = _candidate_pool(user, db, limit + offset, language=language)
+    # Varying the provider window with the offset changes ranks on earlier pages.
+    pool, diagnostics = _candidate_pool(user, db, 100, language=language)
     page = pool[offset:offset + limit]
     cached_page = _cache_tracks(page, db)
-    return {"data": [_public_track(item) for item in cached_page], "limit": limit, "offset": offset, "has_more": offset + limit < len(pool), "personalized": diagnostics["personalized"]}
+    return {
+        "data": [_public_track(item) for item in cached_page],
+        "limit": limit, "offset": offset, "has_more": offset + limit < len(pool),
+        "personalized": any(item.deezer_id in diagnostics["personalized_ids"] for item in cached_page),
+    }
 
 
 @router.get("/recommendations/discover")
@@ -724,9 +786,13 @@ def recommendation_discover(
     # Discover intentionally favours less familiar artists while retaining taste relevance.
     artists, _, events = _taste(user.id, db)
     fresh = [item for item in pool if str((item.get("artist") or {}).get("name") or "").casefold() not in artists]
-    selected = (fresh or pool)[:limit]
+    known = [item for item in pool if str((item.get("artist") or {}).get("name") or "").casefold() in artists]
+    selected = (fresh + known)[:limit]
     cached_page = _cache_tracks(selected, db)
-    return {"data": [_public_track(item) for item in cached_page], "personalized": diagnostics["personalized"], "mode": "discovery"}
+    return {
+        "data": [_public_track(item) for item in cached_page], "mode": "discovery",
+        "personalized": any(item.deezer_id in diagnostics["personalized_ids"] for item in cached_page),
+    }
 
 
 @router.get("/tracks/{deezer_id}/radio")
@@ -822,6 +888,7 @@ def track_radio(
         ).all()
     } if recent_play_event_ids else set()
     filters = _get_user_filters(user.id, db)
+    _apply_exclusions(candidates, filters, user.id, db)
     seen_isrc: set[str] = set()
     ranked = []
     for deezer_track_id, item in candidates.items():

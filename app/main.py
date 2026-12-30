@@ -75,7 +75,7 @@ app.add_middleware(
 # It limits accidental/public API abuse without adding a paid Redis dependency.
 _RATE_LIMIT = 120
 _RATE_WINDOW_SECONDS = 60.0
-_rate_buckets: dict[str, deque[float]] = {}
+_rate_buckets: dict[tuple[str, bool], deque[float]] = {}
 _rate_lock = Lock()
 
 
@@ -83,12 +83,17 @@ _rate_lock = Lock()
 async def limit_api_requests(request: Request, call_next):
     if request.url.path.startswith(("/api/v1/", "/api/v2/admin/")):
         client_ip = request.client.host if request.client else "unknown"
+        # One shared Wi-Fi can have 20 listeners polling every 3 seconds.
+        # Keep that traffic out of the account, search and login budget.
+        polling = (request.url.path.startswith("/api/v1/rooms/")
+                   and request.method in {"GET", "PUT"})
+        limit = 600 if polling else _RATE_LIMIT
         now = monotonic()
         with _rate_lock:
-            bucket = _rate_buckets.setdefault(client_ip, deque())
+            bucket = _rate_buckets.setdefault((client_ip, polling), deque())
             while bucket and now - bucket[0] >= _RATE_WINDOW_SECONDS:
                 bucket.popleft()
-            if len(bucket) >= _RATE_LIMIT:
+            if len(bucket) >= limit:
                 retry_after = max(1, int(_RATE_WINDOW_SECONDS - (now - bucket[0])))
                 return JSONResponse(
                     status_code=429,
@@ -132,6 +137,10 @@ def _filter_tracks(tracks: list[Track], filters: UserFilterSettings, db: Session
     result: list[Track] = []
     seen_canonical: set[str] = set()
     priority = {"original": 0, "clean": 1, "studio": 1, "acoustic": 2, "live": 3, "cover": 4, "parody": 5, "remix": 6}
+    if filters.originals_first:
+        tracks = sorted(tracks, key=lambda t: priority.get(
+            meta_by_track[t.id].version_type if t.id in meta_by_track else "original", 99
+        ))
     for track in tracks:
         meta = meta_by_track.get(track.id)
         version = meta.version_type if meta else "original"
@@ -149,8 +158,6 @@ def _filter_tracks(tracks: list[Track], filters: UserFilterSettings, db: Session
             if canonical in seen_canonical: continue
             seen_canonical.add(canonical)
         result.append(track)
-    if filters.originals_first:
-        result.sort(key=lambda track: priority.get(meta_by_track.get(track.id).version_type if meta_by_track.get(track.id) else "original", 99))
     return result
 
 
@@ -239,9 +246,8 @@ def recommendations(user: User = Depends(current_user), db: Session = Depends(ge
     favorite_ids = set(db.scalars(select(Favorite.track_id).where(Favorite.user_id == user.id)).all())
     recent_ids = set(db.scalars(select(PlayHistory.track_id).where(PlayHistory.user_id == user.id).order_by(PlayHistory.played_at.desc()).limit(20)).all())
     items = list(db.scalars(select(Track).where(Track.is_published.is_(True)).order_by(Track.created_at.desc()).limit(100)))
-    filtered = _filter_tracks(items, filters, db)
-    filtered.sort(key=lambda track: (0 if track.id in favorite_ids else 1 if track.id in recent_ids else 2, -track.created_at.timestamp()))
-    return filtered[:50]
+    items.sort(key=lambda track: (0 if track.id in favorite_ids else 1 if track.id in recent_ids else 2, -track.created_at.timestamp()))
+    return _filter_tracks(items, filters, db)[:50]
 
 
 @app.get("/api/v1/tracks/{track_id}/related", response_model=list[TrackOut])

@@ -10,8 +10,9 @@ from difflib import SequenceMatcher
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, insert, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from .config import settings
@@ -19,8 +20,8 @@ from .db import get_db
 from .music_models import CatalogTrack, LyricsCache, RecommendationCache, TrackLabel
 
 router = APIRouter(prefix="/api/v1", tags=["music catalog"])
-_SIMILAR_CACHE_LOCK = Lock()
-_STREAM_LOOKUP_LOCK = Lock()
+_SIMILAR_CACHE_LOCK = tuple(Lock() for _ in range(128))
+_STREAM_LOOKUP_LOCK = tuple(Lock() for _ in range(128))
 _DEEZER_REQUEST_LOCK = Lock()
 _DEEZER_RESPONSE_CACHE: dict[tuple, tuple[float, dict]] = {}
 _DEEZER_LAST_REQUEST_AT = 0.0
@@ -32,7 +33,8 @@ def _serialize_similar_requests(handler):
     def wrapped(*args, **kwargs):
         # The free Render service runs one instance; serialize cache misses so
         # simultaneous requests do not fan out into duplicate Last.fm lookups.
-        with _SIMILAR_CACHE_LOCK:
+        key = kwargs.get("deezer_id", args[0] if args else 0)
+        with _SIMILAR_CACHE_LOCK[hash(key) % 128]:
             return handler(*args, **kwargs)
     return wrapped
 
@@ -95,8 +97,7 @@ def _get_deezer(path: str, params: dict | None = None, timeout: float = 12) -> d
                 last_status = response.status_code
 
                 if response.status_code == 403:
-                    body = response.text[:240].replace("\\n", " ")
-                    _LOGGER.error("Deezer access denied: status=403 path=%s body=%s", path, body)
+                    _LOGGER.error("Deezer access denied: status=403 path=%s", path)
                     raise HTTPException(503, "Deezer is refusing requests from the API server (HTTP 403)")
                 if response.status_code == 429:
                     retry_after = response.headers.get("Retry-After")
@@ -125,9 +126,7 @@ def _get_deezer(path: str, params: dict | None = None, timeout: float = 12) -> d
                 response.raise_for_status()
                 data = response.json()
                 if not isinstance(data, dict) or data.get("error"):
-                    error = data.get("error") if isinstance(data, dict) else "invalid JSON payload"
-                    _LOGGER.warning("Deezer API error payload: path=%s error=%s", path, str(error)[:240])
-                    raise ValueError(f"Deezer API error: {str(error)[:180]}")
+                    raise ValueError("Invalid Deezer response")
 
                 # A short TTL collapses duplicate screen requests without
                 # making search results or radio feeds stale for long.
@@ -144,7 +143,7 @@ def _get_deezer(path: str, params: dict | None = None, timeout: float = 12) -> d
                 last_error = exc
                 _LOGGER.warning(
                     "Deezer request failed: path=%s status=%s attempt=%s error=%s",
-                    path, last_status, attempt + 1, str(exc)[:240],
+                    path, last_status, attempt + 1, type(exc).__name__,
                 )
                 if attempt < 2:
                     sleep(0.35 * (attempt + 1))
@@ -152,7 +151,7 @@ def _get_deezer(path: str, params: dict | None = None, timeout: float = 12) -> d
 
         raise HTTPException(
             502,
-            f"Deezer request failed after retries (upstream_status={last_status}): {last_error}",
+            f"Deezer request failed after retries (upstream_status={last_status})",
         ) from last_error
 
 
@@ -161,90 +160,109 @@ def _serialize_stream_lookups(handler):
     def wrapped(*args, **kwargs):
         # A single Render instance should not fan out several uncached
         # YouTube Music lookups when the user skips tracks rapidly.
-        with _STREAM_LOOKUP_LOCK:
+        key = kwargs.get("deezer_id", args[0] if args else 0)
+        with _STREAM_LOOKUP_LOCK[hash(key) % 128]:
             return handler(*args, **kwargs)
     return wrapped
 
 
 def _cache_track(raw: dict, db: Session, *, commit: bool = True) -> CatalogTrack:
-    artist = raw.get("artist") if isinstance(raw.get("artist"), dict) else {}
+    items = _cache_tracks([raw], db, commit=commit)
+    if not items:
+        raise HTTPException(502, "Incomplete track metadata")
+    return items[0]
+
+
+def _track_values(raw: dict, previous: CatalogTrack | None) -> dict:
+    # A page can contain public previews from a prior radio request. Preserve
+    # provider details absent from these previews, especially rank and genre.
+    if previous is not None:
+        old = json.loads(previous.metadata_json or "{}")
+        raw = {**old, **raw}
+        for field in ("artist", "album", "metadata"):
+            if isinstance(old.get(field), dict) and isinstance(raw.get(field), dict):
+                raw[field] = {**old[field], **raw[field]}
+    artist = raw["artist"]
     album = raw.get("album") if isinstance(raw.get("album"), dict) else {}
-    deezer_id = raw.get("id")
-    if not isinstance(deezer_id, int):
-        raise HTTPException(502, "Deezer track has no valid id")
-    item = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id))
-    values = {
+    return {
         "isrc": raw.get("isrc"),
-        "title": str(raw.get("title") or "").strip(),
-        "artist": str(artist.get("name") or "").strip(),
+        "title": str(raw["title"]).strip(),
+        "artist": str(artist["name"]).strip(),
         "album": str(album.get("title") or "").strip(),
         "duration_sec": int(raw.get("duration") or 0),
         "cover_url": str(album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium") or "") or None,
         "metadata_json": json.dumps(raw, ensure_ascii=False),
-        "updated_at": datetime.utcnow(),
     }
-    if not values["title"] or not values["artist"]:
-        raise HTTPException(502, "Deezer returned incomplete track metadata")
-    if item is None:
-        try:
-            with db.begin_nested():
-                item = CatalogTrack(deezer_id=deezer_id, **values)
-                db.add(item)
-                db.flush()
-        except IntegrityError:
-            # A parallel search/feed request may have inserted this Deezer ID.
-            item = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id))
-            if item is None:
-                raise
-            for key, value in values.items():
-                setattr(item, key, value)
-    else:
-        for key, value in values.items():
-            setattr(item, key, value)
-
-    # Flush assigns the catalog ID without committing the caller's transaction.
-    db.flush()
-    known = {row.label for row in db.scalars(select(TrackLabel).where(TrackLabel.catalog_track_id == item.id)).all()}
-    for label in _title_labels(item.title):
-        if label not in known:
-            db.add(TrackLabel(catalog_track_id=item.id, label=label, source="title_rule", confidence=0.95))
-    if commit:
-        db.commit()
-        db.refresh(item)
-    return item
 
 
-def _cache_tracks(raw_tracks: list[dict], db: Session) -> list[CatalogTrack]:
-    """Persist a page of provider candidates in one transaction.
-
-    Recommendation results must already exist in the catalog before the client
-    asks /stream; otherwise every next-track request depends on a fresh Deezer
-    metadata lookup and can fail during a provider outage.
-    """
-    unique: dict[int, dict] = {}
+def _cache_tracks(raw_tracks: list[dict], db: Session, *, commit: bool = True) -> list[CatalogTrack]:
+    """Read and write the whole page in batches, with at most one commit."""
+    unique = {}
     for raw in raw_tracks:
-        deezer_id = raw.get("id") if isinstance(raw, dict) else None
-        if (
-            isinstance(deezer_id, int)
-            and str(raw.get("title") or "").strip()
-            and isinstance(raw.get("artist"), dict)
-            and str(raw["artist"].get("name") or "").strip()
-        ):
-            unique[deezer_id] = raw
-    items = [_cache_track(raw, db, commit=False) for raw in unique.values()]
-    if items:
-        db.commit()
-        for item in items:
-            db.refresh(item)
-    return items
+        if (isinstance(raw, dict) and type(raw.get("id")) is int
+                and str(raw.get("title") or "").strip() and isinstance(raw.get("artist"), dict)
+                and str(raw["artist"].get("name") or "").strip()):
+            unique[raw["id"]] = raw
+    if not unique:
+        return []
+    query = select(CatalogTrack).where(CatalogTrack.deezer_id.in_(list(unique)))
+    items = {row.deezer_id: row for row in db.scalars(query)}
+    additions = []
+    relabel = set()
+    changed = False
+    for key in sorted(unique):
+        previous = items.get(key)
+        values = _track_values(unique[key], previous)
+        if previous is None:
+            additions.append({"deezer_id": key, **values})
+        elif previous.metadata_json != values["metadata_json"]:
+            if previous.title != values["title"]:
+                relabel.add(previous.id)
+            for field, value in values.items():
+                setattr(previous, field, value)
+            changed = True
+    if additions:
+        # Competing searches may discover the same track. Only the insertion
+        # winner generates its labels. A single re-read includes both winners.
+        dialect_insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+        stmt = dialect_insert(CatalogTrack).values(additions).on_conflict_do_nothing(
+            index_elements=[CatalogTrack.deezer_id]
+        ).returning(CatalogTrack.id)
+        inserted = set(db.scalars(stmt))
+        items.update((row.deezer_id, row) for row in db.scalars(query))
+        changed = True
+    else:
+        inserted = set()
+    if relabel:
+        db.execute(delete(TrackLabel).where(
+            TrackLabel.catalog_track_id.in_(relabel), TrackLabel.source == "title_rule"
+        ))
+    labels = [
+        dict(catalog_track_id=row.id, label=label, source="title_rule", confidence=0.95)
+        for row in items.values() if row.id in inserted or row.id in relabel
+        for label in _title_labels(row.title)
+    ]
+    if labels:
+        db.execute(insert(TrackLabel), labels)
+    if changed:
+        db.flush()
+        if commit:
+            db.commit()
+            items = {row.deezer_id: row for row in db.scalars(query)}
+    return [items[key] for key in unique]
 
 
 def _public_track(item: CatalogTrack) -> dict:
     raw = json.loads(item.metadata_json or "{}")
-    artist = raw.get("artist") or {}
-    album = raw.get("album") or {}
+    artist = raw.get("artist") if isinstance(raw.get("artist"), dict) else {}
+    album = raw.get("album") if isinstance(raw.get("album"), dict) else {}
+    metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+    ranking = {key: raw[key] for key in ("rank", "genre") if key in raw}
+    if metadata:
+        ranking["metadata"] = {key: metadata[key] for key in ("version_type", "is_ai_generated") if key in metadata}
     return {
         "id": item.deezer_id, "title": item.title,
+        **ranking,
         "title_short": raw.get("title_short") or item.title,
         "isrc": item.isrc, "duration": item.duration_sec,
         "link": raw.get("link", ""), "preview": raw.get("preview", ""),
@@ -255,6 +273,7 @@ def _public_track(item: CatalogTrack) -> dict:
                    "picture_xl": artist.get("picture_xl", ""),
                    "picture_big": artist.get("picture_big", "")},
         "album": {"id": album.get("id"), "title": item.album,
+                  **({"genre": album["genre"]} if "genre" in album else {}),
                   "cover_xl": item.cover_url or "", "cover_big": item.cover_url or "",
                   "nb_tracks": album.get("nb_tracks")},
     }
@@ -303,7 +322,7 @@ def _youtube_search(query: str, limit: int) -> list[dict]:
     try:
         from ytmusicapi import YTMusic
         client = YTMusic(language=settings.ytmusic_language, location=settings.ytmusic_location)
-        page_size = min(25, max(1, limit))
+        page_size = min(500, max(1, limit))
         candidates = client.search(query, filter="songs", limit=page_size)
         converted = [
             raw for candidate in candidates if isinstance(candidate, dict)
@@ -319,12 +338,12 @@ def _youtube_search(query: str, limit: int) -> list[dict]:
                 for raw in [_youtube_candidate_to_raw(candidate)] if raw
             ]
         _LOGGER.info(
-            "YouTube Music search completed: query=%r candidates=%s usable=%s",
-            query[:80], len(candidates), len(converted),
+            "YouTube Music search completed: candidates=%s usable=%s",
+            len(candidates), len(converted),
         )
         return converted
     except Exception as exc:
-        _LOGGER.exception("YouTube Music search failed")
+        _LOGGER.warning("YouTube Music search failed: %s", type(exc).__name__)
         raise HTTPException(503, "YouTube Music catalog is temporarily unavailable") from exc
 
 
@@ -345,9 +364,9 @@ def _youtube_chart(limit: int) -> list[dict]:
         raise HTTPException(503, "Both Deezer and YouTube Music charts are unavailable") from exc
 
 
-def _get_track(deezer_id: int, db: Session) -> CatalogTrack:
+def _get_track(deezer_id: int, db: Session, *, commit: bool = True) -> CatalogTrack:
     item = db.scalar(select(CatalogTrack).where(CatalogTrack.deezer_id == deezer_id))
-    return item if item is not None else _cache_track(_get_deezer(f"/track/{deezer_id}"), db)
+    return item if item is not None else _cache_track(_get_deezer(f"/track/{deezer_id}"), db, commit=commit)
 
 @router.get("/search")
 def search_tracks(
@@ -356,49 +375,76 @@ def search_tracks(
     index: int = Query(default=0, ge=0, le=10000),
     provider: str = Query(default="deezer", pattern="^(all|deezer|youtube)$"),
     db: Session = Depends(get_db),
+    cursor: str | None = None,
 ):
-    if not q.strip():
+    q = q.strip()
+    if not q:
         return {"data": []}
-    output = []
-    seen = set()
-    deezer_failed = False
-    if provider in {"all", "deezer"}:
-        deezer_limit = max(1, limit // 2) if provider == "all" else limit
+    split = max(1, limit // 2) if provider == "all" else limit
+    # New clients remember each catalog position, even if a source disappears
+    # between pages. Keep index-only requests usable during sustained outages.
+    if cursor is not None:
+        if not re.fullmatch(r"[0-9]{1,5}:[0-9]{1,3}", cursor):
+            raise HTTPException(422, "Invalid search cursor")
+        d_offset, y_offset = map(int, cursor.split(":"))
+        if d_offset > 10000 or y_offset > 500:
+            raise HTTPException(422, "Search cursor out of range")
+    else:
+        d_offset = index * split // limit if provider != "youtube" else 0
+        y_offset = index - d_offset if provider == "all" else (index if provider == "youtube" else 0)
+
+    def deezer_page(offset):
+        # One extra result distinguishes a full final page from a continuation.
+        data = _get_deezer("/search", {"q": q, "limit": limit + 1, "index": offset})
+        return [item for item in data.get("data", []) if isinstance(item, dict)]
+
+    deezer, youtube = [], []
+    if provider != "youtube":
         try:
-            data = _get_deezer("/search", {"q": q.strip(), "limit": deezer_limit, "index": index})
-            for raw in data.get("data", []):
-                if isinstance(raw, dict):
-                    item = _cache_track(raw, db)
-                    if item.deezer_id not in seen:
-                        output.append(_public_track(item))
-                        seen.add(item.deezer_id)
+            deezer = deezer_page(d_offset)
         except HTTPException:
-            deezer_failed = True
-            _LOGGER.warning("Deezer search unavailable; falling back to standalone YouTube Music catalog")
-    # "deezer" remains the compatibility default, but it no longer makes
-    # playback/search unavailable when Deezer blocks the Render IP.
-    if provider == "youtube" or provider == "all" or (provider == "deezer" and (deezer_failed or not output)):
-        candidates = _youtube_search(q.strip(), limit - len(output))
-        for raw in candidates:
-            item = _cache_track(raw, db)
-            if item.deezer_id not in seen:
-                result = _public_track(item)
-                result["search_source"] = "youtube_music"
-                output.append(result)
-                seen.add(item.deezer_id)
-            if len(output) >= limit:
-                break
-    return {"data": output[:limit], "providers": ["deezer", "youtube_music"] if provider in {"all", "deezer"} else ["youtube_music"]}
+            _LOGGER.warning("Deezer search unavailable")
+        if cursor is None and not deezer:
+            y_offset = index
+    if (provider in {"youtube", "all"} or not deezer) and y_offset < 500:
+        try:
+            end = min(500, y_offset + limit + 1)
+            youtube = _youtube_search(q, end)[y_offset:end]
+        except HTTPException:
+            if not deezer:
+                raise
+    if cursor is None and provider == "all" and not youtube and deezer and d_offset != index:
+        d_offset = index
+        deezer = deezer_page(d_offset)
+
+    d_count = min(len(deezer), max(split, limit - len(youtube)))
+    y_count = min(len(youtube), limit - d_count)
+    page = deezer[:d_count] + youtube[:y_count]
+    d_offset += d_count
+    y_offset += y_count
+    output = []
+    for item in _cache_tracks(page, db):
+        row = _public_track(item)
+        if row["provider"] == "youtube_music":
+            row["search_source"] = "youtube_music"
+        output.append(row)
+    has_more = d_offset <= 10000 and (d_count < len(deezer) or y_count < len(youtube))
+    return {
+        "data": output,
+        "providers": ["youtube_music"] if provider == "youtube" else ["deezer", "youtube_music"],
+        "has_more": has_more,
+        "next_cursor": f"{d_offset}:{y_offset}" if has_more else None,
+    }
 
 
 @router.get("/chart")
 def chart_tracks(limit: int = Query(default=40, ge=1, le=100), db: Session = Depends(get_db)):
     try:
         data = _get_deezer("/chart/0/tracks", {"limit": limit})
-        items = [_cache_track(raw, db) for raw in data.get("data", []) if isinstance(raw, dict)]
+        items = _cache_tracks(data.get("data", []), db)
     except HTTPException:
         _LOGGER.warning("Deezer chart unavailable; using YouTube Music chart")
-        items = [_cache_track(raw, db) for raw in _youtube_chart(limit)]
+        items = _cache_tracks(_youtube_chart(limit), db)
     return {"data": [_public_track(item) for item in items]}
 
 
@@ -422,7 +468,11 @@ def _duration_seconds(value) -> int | None:
 
 
 def _normalise(value: str) -> str:
-    return re.sub(r"[^a-z0-9а-яё]+", " ", value.lower()).strip()
+    return re.sub(r"[\W_]+", " ", value.casefold()).strip()
+
+
+def _version_markers(title: str) -> set[str]:
+    return set(re.findall(r"\b(?:live|concert|acoustic|unplugged|remix|cover|slowed|nightcore|instrumental)\b", title))
 
 
 def _match_youtube_music(track: CatalogTrack) -> str:
@@ -430,8 +480,10 @@ def _match_youtube_music(track: CatalogTrack) -> str:
         from ytmusicapi import YTMusic
         candidates = YTMusic().search(f"{track.artist} {track.title}", filter="songs", limit=15)
     except Exception as exc:
-        raise HTTPException(503, f"YouTube Music matcher unavailable: {exc}") from exc
+        raise HTTPException(503, "YouTube Music matcher unavailable") from exc
     expected_title, expected_artist = _normalise(track.title), _normalise(track.artist)
+    if not expected_title or not expected_artist:
+        raise HTTPException(404, "No usable track identity")
     ranked = []
     for candidate in candidates:
         if not isinstance(candidate, dict) or not candidate.get("videoId"):
@@ -439,7 +491,10 @@ def _match_youtube_music(track: CatalogTrack) -> str:
         duration = _duration_seconds(candidate.get("duration_seconds") or candidate.get("duration"))
         if duration is None or abs(duration - track.duration_sec) > 5:
             continue
-        title_score = SequenceMatcher(None, expected_title, _normalise(str(candidate.get("title") or ""))).ratio()
+        title = _normalise(str(candidate.get("title") or ""))
+        if _version_markers(title) != _version_markers(expected_title):
+            continue
+        title_score = SequenceMatcher(None, expected_title, title).ratio()
         artists = candidate.get("artists") or []
         artist_text = " ".join(str(item.get("name", "")) for item in artists if isinstance(item, dict))
         artist_score = SequenceMatcher(None, expected_artist, _normalise(artist_text)).ratio()
@@ -461,10 +516,8 @@ def track_stream_id(
     db: Session = Depends(get_db),
 ):
     track = _get_track(deezer_id, db)
-    if refresh:
-        track.yt_video_id = None
-        db.commit()
-    if not track.yt_video_id:
+    # A temporary lookup failure must not evict an existing mapping.
+    if refresh or not track.yt_video_id:
         metadata = json.loads(track.metadata_json or "{}")
         if metadata.get("provider") == "youtube_music" and YT_ID.fullmatch(str(metadata.get("videoId") or "")):
             track.yt_video_id = str(metadata["videoId"])
@@ -492,7 +545,7 @@ def track_lyrics(deezer_id: int, db: Session = Depends(get_db)):
     try:
         response = httpx.get(settings.lrclib_api_base_url.rstrip("/") + "/api/get", params=params, timeout=10, headers={"User-Agent": "FlowLy/1.0"})
     except httpx.HTTPError as exc:
-        raise HTTPException(502, f"LRCLIB request failed: {exc}") from exc
+        raise HTTPException(502, "LRCLIB request failed") from exc
     if response.status_code == 404:
         if cached is None:
             cached = LyricsCache(track_id=track.id)
@@ -527,29 +580,33 @@ def track_lyrics(deezer_id: int, db: Session = Depends(get_db)):
 
 
 def _lastfm(method: str, params: dict) -> dict:
-    if not settings.lastfm_api_key:        raise HTTPException(503, "LASTFM_API_KEY is not configured")
+    if not settings.lastfm_api_key:
+        raise HTTPException(503, "LASTFM_API_KEY is not configured")
     query = {"method": method, "api_key": settings.lastfm_api_key, "format": "json", **params}
     try:
         response = httpx.get("https://ws.audioscrobbler.com/2.0/", params=query, timeout=6)
         response.raise_for_status()
         data = response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(502, f"Last.fm request failed: {exc}") from exc
+        raise HTTPException(502, "Last.fm request failed") from exc
     if not isinstance(data, dict) or data.get("error"):
         raise HTTPException(502, "Last.fm returned an invalid response")
     return data
 
 
-def _deezer_match(title: str, artist: str, db: Session) -> dict | None:
+def _deezer_match(title: str, artist: str) -> dict | None:
     data = _get_deezer("/search", {"q": f"{artist} {title}", "limit": 10}, timeout=3)
     candidates = [raw for raw in data.get("data", []) if isinstance(raw, dict)]
     ranked: list[tuple[float, float, float, dict]] = []
     expected_title, expected_artist = _normalise(title), _normalise(artist)
+    if not expected_title or not expected_artist:
+        return None
     for raw in candidates:
         raw_artist = raw.get("artist") if isinstance(raw.get("artist"), dict) else {}
-        title_score = SequenceMatcher(
-            None, expected_title, _normalise(str(raw.get("title") or ""))
-        ).ratio()
+        candidate_title = _normalise(str(raw.get("title") or ""))
+        if _version_markers(candidate_title) != _version_markers(expected_title):
+            continue
+        title_score = SequenceMatcher(None, expected_title, candidate_title).ratio()
         artist_score = SequenceMatcher(
             None, expected_artist, _normalise(str(raw_artist.get("name") or ""))
         ).ratio()
@@ -562,7 +619,7 @@ def _deezer_match(title: str, artist: str, db: Session) -> dict | None:
     best = ranked[0]
     if best[0] < 0.62:
         return None
-    return _public_track(_cache_track(best[3], db))
+    return best[3]
 
 
 def _youtube_radio_tracks(track: CatalogTrack, limit: int, db: Session) -> list[dict]:
@@ -580,7 +637,7 @@ def _youtube_radio_tracks(track: CatalogTrack, limit: int, db: Session) -> list[
             location=settings.ytmusic_location,
         ).get_watch_playlist(videoId=video_id, limit=min(50, limit + 5))
     except Exception as exc:
-        _LOGGER.warning("YouTube Music radio unavailable: %s", str(exc)[:240])
+        _LOGGER.warning("YouTube Music radio unavailable: %s", type(exc).__name__)
         return []
 
     candidates = playlist.get("tracks") or playlist.get("videos") or []
@@ -593,11 +650,7 @@ def _youtube_radio_tracks(track: CatalogTrack, limit: int, db: Session) -> list[
         if raw is None or raw["id"] in seen:
             continue
         seen.add(raw["id"])
-        try:
-            mapped.append(_public_track(_cache_track(raw, db)))
-        except (HTTPException, IntegrityError):
-            db.rollback()
-            continue
+        mapped.append(raw)
         if len(mapped) >= limit:
             break
     return mapped
@@ -609,11 +662,12 @@ def track_similar(deezer_id: int, limit: int = Query(default=20, ge=1, le=50), d
     track = _get_track(deezer_id, db)
     cached = db.scalar(select(RecommendationCache).where(RecommendationCache.track_id == track.id))
     ttl = timedelta(days=max(1, settings.music_cache_ttl_days))
+    cached_data, cached_tags = [], []
     if cached is not None and datetime.utcnow() - cached.updated_at < ttl:
         cached_data = json.loads(cached.similar_json)
         cached_tags = json.loads(cached.tags_json)
         # Empty cache results are retried instead of pinning a one-item queue.
-        if cached_data and (cached_tags or not settings.lastfm_api_key):
+        if len(cached_data) >= limit and (cached_tags or not settings.lastfm_api_key):
             return {"deezer_id": deezer_id, "data": cached_data[:limit], "tags": cached_tags}
 
     mapped = []
@@ -641,7 +695,7 @@ def track_similar(deezer_id: int, limit: int = Query(default=20, ge=1, le=50), d
                 if not title or not artist:
                     continue
                 try:
-                    result = _deezer_match(title, artist, db)
+                    result = _deezer_match(title, artist)
                 except HTTPException:
                     result = None
                 if result:
@@ -651,16 +705,12 @@ def track_similar(deezer_id: int, limit: int = Query(default=20, ge=1, le=50), d
                 for item in tags_raw if isinstance(item, dict) and item.get("name")
             ]
         except Exception as exc:
-            _LOGGER.warning("Last.fm recommendations unavailable: %s", str(exc)[:240])
+            _LOGGER.warning("Last.fm recommendations unavailable: %s", type(exc).__name__)
     else:
         try:
             radio_data = _get_deezer(f"/track/{deezer_id}/radio", {"limit": limit})
-            for item in radio_data.get("data", [])[:limit]:
-                if isinstance(item, dict):
-                    try:
-                        mapped.append(_public_track(_cache_track(item, db)))
-                    except HTTPException:
-                        continue
+            mapped = [row for row in radio_data.get("data", [])[:limit]
+                      if isinstance(row, dict) and row.get("id") != deezer_id]
         except HTTPException as exc:
             _LOGGER.warning("Deezer radio unavailable; using YouTube Music: %s", exc.detail)
 
@@ -669,15 +719,22 @@ def track_similar(deezer_id: int, limit: int = Query(default=20, ge=1, le=50), d
     if len(mapped) < limit:
         try:
             fallback = _youtube_radio_tracks(track, limit - len(mapped), db)
-            known = {int(item.get("id", 0)) for item in mapped}
-            mapped.extend(item for item in fallback if int(item.get("id", 0)) not in known)
+            mapped.extend(item for item in fallback if item.get("id") != deezer_id)
         except Exception as exc:
-            _LOGGER.warning("YouTube Music recommendation fallback failed: %s", str(exc)[:240])
+            _LOGGER.warning("YouTube Music recommendation fallback failed: %s", type(exc).__name__)
 
+    # Persist related tracks and the recommendation snapshot together. Preserve
+    # earlier useful results if a partial upstream outage returns fewer tracks.
+    mapped = [_public_track(row) for row in _cache_tracks(mapped, db, commit=False)]
+    if len(cached_data) > len(mapped):
+        if mapped:
+            db.commit()
+        return {"deezer_id": deezer_id, "data": cached_data[:limit], "tags": tags or cached_tags}
     if cached is None:
         cached = RecommendationCache(track_id=track.id)
         db.add(cached)
     cached.similar_json = json.dumps(mapped, ensure_ascii=False)
+    tags = tags or cached_tags
     cached.tags_json = json.dumps(tags, ensure_ascii=False)
     cached.updated_at = datetime.utcnow()
     db.commit()
