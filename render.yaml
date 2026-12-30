@@ -28,10 +28,3 @@ services:
         value: UA
       - key: MUSIC_CACHE_TTL_DAYS
         value: "14"
-
-databases:
-  - name: flowly-api-db
-    plan: free
-    region: frankfurt
-    postgresMajorVersion: "18"
-    databaseName: flowly_api_db
