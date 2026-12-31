@@ -16,10 +16,12 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from .config import settings
+from . import stream_match
 from .db import get_db
 from .music_models import CatalogTrack, LyricsCache, RecommendationCache, TrackLabel
 
 router = APIRouter(prefix="/api/v1", tags=["music catalog"])
+router.include_router(stream_match.router)
 _SIMILAR_CACHE_LOCK = tuple(Lock() for _ in range(128))
 _STREAM_LOOKUP_LOCK = tuple(Lock() for _ in range(128))
 _DEEZER_REQUEST_LOCK = Lock()

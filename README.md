@@ -57,10 +57,13 @@ Track versions are represented by `TrackMetadata.version_type`:
 - `GET /api/v1/chart`
 - `GET /api/v1/track/{deezer_id}`
 - `GET /api/v1/track/{deezer_id}/stream` (returns `yt_video_id` only)
+- `POST /api/v1/stream/match` (rank on-device search results for SoundCloud, Bandcamp, VK or Yandex Music)
 - `GET /api/v1/track/{deezer_id}/lyrics`
 - `GET /api/v1/track/{deezer_id}/similar`
 
 The API never fetches, stores, proxies, or returns audio bytes or stream URLs. The Android client resolves `yt_video_id` locally with NewPipe Extractor.
+
+For `POST /api/v1/stream/match`, send `provider` (`soundcloud`, `bandcamp`, `vk` or `yandex`), `title`, `artist`, `duration_sec` and up to 20 `candidates` with the same recording fields plus `provider_id`. The response contains `provider` and up to three ranked `ids`. Bandcamp can report zero seconds during search. The device checks duration before starting playback. Keep tokens and media URLs on the device.
 
 ### Music
 - `GET /api/v1/tracks`
