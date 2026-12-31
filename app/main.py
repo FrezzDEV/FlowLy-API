@@ -55,6 +55,11 @@ from .account_library import router as account_library_router
 from .admin import router as admin_router
 Base.metadata.create_all(bind=engine)
 upgrade_catalog_deezer_id()
+# create_all does not alter existing listening room tables.
+if not any(c["name"] == "avatar" for c in inspect(engine).get_columns("listening_room_members")):
+    with engine.begin() as connection:
+        guard = "IF NOT EXISTS " if engine.dialect.name == "postgresql" else ""
+        connection.exec_driver_sql(f"ALTER TABLE listening_room_members ADD COLUMN {guard}avatar VARCHAR(2048)")
 app = FastAPI(title=settings.app_name, version="0.3.0")
 app.include_router(theme_features_router)
 app.include_router(music_catalog_router)

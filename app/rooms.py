@@ -5,6 +5,7 @@ the snapshot and send their tracks to the inbox, which the host empties.
 """
 import json
 import secrets
+import re
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -49,6 +50,7 @@ class RoomMember(Base):
     room_id: Mapped[int] = mapped_column(ForeignKey("listening_rooms.id", ondelete="CASCADE"), index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(40))
+    avatar: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     seen_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -70,6 +72,16 @@ def _checked_track(track: dict) -> dict:
 
 class MemberIn(BaseModel):
     name: str = Field(min_length=1, max_length=40)
+
+    avatar: str | None = Field(default=None, max_length=2048)
+
+    @field_validator("avatar")
+    @classmethod
+    def profile_photo(cls, value: str | None) -> str | None:
+        # Room participants should never be directed to arbitrary hosts.
+        if value and re.fullmatch(r"https://lh[0-9]+[.]googleusercontent[.]com/[^\\\s]+", value):
+            return value
+        return None
 
     @field_validator("name")
     @classmethod
@@ -151,7 +163,8 @@ def _snapshot(room: Room, user: User, db: Session) -> dict:
         "is_host": is_host,
         "host_online": live,
         "members": [
-            {"name": item.name, "host": item.user_id == room.host_id}
+            {"name": item.name, "host": item.user_id == room.host_id,
+             "self": item.user_id == user.id, "avatar": item.avatar}
             for item in members
             if now - item.seen_at <= MEMBER_TIMEOUT or item.user_id == room.host_id
         ],
@@ -187,7 +200,7 @@ def create_room(data: MemberIn, user: User = Depends(current_user), db: Session 
             db.rollback()
     else:
         raise HTTPException(503, "Could not create a room")
-    db.add(RoomMember(room_id=room.id, user_id=user.id, name=data.name))
+    db.add(RoomMember(room_id=room.id, user_id=user.id, name=data.name, avatar=data.avatar))
     db.commit()
     return _snapshot(room, user, db)
 
@@ -205,9 +218,10 @@ def join_room(code: str, data: MemberIn, user: User = Depends(current_user), db:
         count = db.scalar(select(func.count()).select_from(RoomMember).where(RoomMember.room_id == room.id))
         if count >= MAX_MEMBERS:
             raise HTTPException(409, "Room is full")
-        db.add(RoomMember(room_id=room.id, user_id=user.id, name=data.name))
+        db.add(RoomMember(room_id=room.id, user_id=user.id, name=data.name, avatar=data.avatar))
     else:
         member.name = data.name
+        member.avatar = data.avatar
         member.seen_at = datetime.utcnow()
     db.commit()
     return _snapshot(room, user, db)

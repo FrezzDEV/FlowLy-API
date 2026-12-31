@@ -50,3 +50,16 @@ def test_bad_tracks_are_refused():
 
 def test_ai_flags_are_empty_for_unknown_tracks():
     assert client.get("/api/v1/tracks/ai-flags?ids=1,abc,2").json() == {"ids": []}
+
+
+def test_room_avatars_are_scoped_and_refresh_on_rejoin():
+    host, guest = _auth(), _auth()
+    photo = "https://lh3.googleusercontent.com/a/example=s96-c"
+    created = client.post("/api/v1/rooms", json={"name": "Host", "avatar": photo}, headers=host).json()
+    url = "/api/v1/rooms/" + created["code"]
+    joined = client.post(url + "/join", json={"name": "Guest", "avatar": photo + "2"}, headers=guest).json()
+    assert [m["self"] for m in joined["members"]] == [False, True]
+    assert joined["members"][0]["avatar"] == photo
+    assert client.get(url, headers=host).json()["members"][1]["avatar"] == photo + "2"
+    client.post(url + "/join", json={"name": "Guest", "avatar": "https://lh3.googleusercontent.com.example.org/x"}, headers=guest)
+    assert client.get(url, headers=host).json()["members"][1]["avatar"] is None
