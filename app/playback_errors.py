@@ -22,11 +22,11 @@ class PlaybackError(BaseModel):
     occurred_at: AwareDatetime
     version: str = Field(max_length=40, pattern=r"^[0-9][0-9A-Za-z.+_-]*$")
     provider: Literal["youtube_music", "audius", "soundcloud", "bandcamp", "vk", "yandex", "auto"]
-    stage: Literal["search", "resolve", "open", "play", "refresh"]
+    stage: Literal["search", "resolve", "open", "play", "refresh", "download"]
     artist: str = Field(min_length=1, max_length=160)
     title: str = Field(min_length=1, max_length=160)
     reason: Literal["http", "dns", "tls", "timeout", "network", "player", "unavailable",
-                    "no_match", "resolver", "duration_mismatch", "unknown"]
+                    "no_match", "resolver", "duration_mismatch", "invalid_audio", "unknown"]
     http_status: int | None = Field(default=None, ge=400, le=599)
     player_code: int | None = Field(default=None, ge=-2147483648, le=2147483647)
     exo_code: int | None = Field(default=None, ge=0, le=2147483647)

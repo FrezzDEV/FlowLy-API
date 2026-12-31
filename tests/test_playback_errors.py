@@ -38,3 +38,12 @@ def test_separate_diagnostics_rate_limit():
         assert limited.post(path, json=event).status_code == 204
     assert limited.post(path, json=event).status_code == 429
     assert limited.get(path.replace("playback/errors", "search")).status_code == 200
+
+
+def test_broken_download_can_report_without_http_status(caplog):
+    payload = dict(event, stage="download", reason="invalid_audio")
+    for field in ("http_status", "player_code", "exo_code", "exo_name"):
+        payload.pop(field)
+    assert client.post(path, json=payload).status_code == 204
+    assert '"stage":"download"' in caplog.text
+    assert '"http_status"' not in caplog.text
