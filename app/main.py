@@ -75,7 +75,7 @@ app.add_middleware(
 # It limits accidental/public API abuse without adding a paid Redis dependency.
 _RATE_LIMIT = 120
 _RATE_WINDOW_SECONDS = 60.0
-_rate_buckets: dict[tuple[str, bool], deque[float]] = {}
+_rate_buckets: dict[tuple[str, str], deque[float]] = {}
 _rate_lock = Lock()
 
 
@@ -87,10 +87,15 @@ async def limit_api_requests(request: Request, call_next):
         # Keep that traffic out of the account, search and login budget.
         polling = (request.url.path.startswith("/api/v1/rooms/")
                    and request.method in {"GET", "PUT"})
-        limit = 600 if polling else _RATE_LIMIT
+        if request.url.path == "/api/v1/playback/errors":
+            group, limit = "diagnostics", 20
+        elif polling:
+            group, limit = "polling", 600
+        else:
+            group, limit = "default", _RATE_LIMIT
         now = monotonic()
         with _rate_lock:
-            bucket = _rate_buckets.setdefault((client_ip, polling), deque())
+            bucket = _rate_buckets.setdefault((client_ip, group), deque())
             while bucket and now - bucket[0] >= _RATE_WINDOW_SECONDS:
                 bucket.popleft()
             if len(bucket) >= limit:

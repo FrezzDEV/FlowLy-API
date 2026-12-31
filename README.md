@@ -131,3 +131,9 @@ See `.env.example`. Configure `LASTFM_API_KEY` for recommendations. Deezer and L
 pip install -r requirements.txt pytest
 pytest -q
 ```
+
+### Playback diagnostics
+
+`POST /api/v1/playback/errors` accepts a bounded client report and returns 204. Search Render runtime logs for `playback_error`. The JSON includes the device timestamp in UTC, app version, title, artist, provider, stage and reason. Optional fields include `http_status`, `player_code`, `exo_code` and `exo_name`. A missing HTTP status means the client had no confirmed status. Failed attempts may precede successful fallback playback.
+
+These are unverified client reports. The public endpoint has a separate limit of 20 requests per minute per IP per process. It does not store events in the database. Keep credentials, URLs, exception messages and user or device identifiers out of the request.
